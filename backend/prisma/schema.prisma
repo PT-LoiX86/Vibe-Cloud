@@ -54,6 +54,24 @@ enum VmLifecycleAction {
   TERMINATE
 }
 
+enum VmStatusEventType {
+  PROVISIONED
+  ACTION_REQUESTED
+  ACTION_COMPLETED
+  ACTION_FAILED
+  EXTERNAL_STATE_CHANGE
+  TERMINATED
+}
+
+model UserSession {
+  sid    String   @id @db.VarChar
+  sess   Json     @db.Json
+  expire DateTime @db.Timestamp(6)
+
+  @@index([expire], map: "IDX_session_expire")
+  @@map("user_sessions")
+}
+
 model User {
   id                 String        @id @default(uuid())
   username           String        @unique
@@ -245,6 +263,8 @@ model VirtualMachine {
   operatingSystem     OperatingSystem        @relation(fields: [operatingSystemId], references: [id])
   vmOffering          VmOffering?            @relation(fields: [vmOfferingId], references: [id])
   lifecycleOperations VmLifecycleOperation[]
+  metricSamples       VmMetricSample[]
+  statusEvents        VmStatusEvent[]
 
   @@index([userId, status, createdAt])
   @@map("virtual_machines")
@@ -284,4 +304,54 @@ model AuditEvent {
 
   @@index([createdAt])
   @@map("audit_events")
+}
+
+model VmMetricSample {
+  id                String   @id @default(uuid())
+  virtualMachineId  String   @map("virtual_machine_id")
+  opennebulaVmId    Int      @map("opennebula_vm_id")
+  sampledAt         DateTime @map("sampled_at")
+  cpuPercent        Float    @map("cpu_percent")
+  memoryUsedMb      Float    @map("memory_used_mb")
+  memoryAllocatedMb Int      @map("memory_allocated_mb")
+  netRxBytes        BigInt   @map("net_rx_bytes")
+  netTxBytes        BigInt   @map("net_tx_bytes")
+  netRxBps          Float    @map("net_rx_bps")
+  netTxBps          Float    @map("net_tx_bps")
+  diskRdBytes       BigInt   @map("disk_rd_bytes")
+  diskWrBytes       BigInt   @map("disk_wr_bytes")
+  diskRdBps         Float    @map("disk_rd_bps")
+  diskWrBps         Float    @map("disk_wr_bps")
+  diskRdIops        Float    @map("disk_rd_iops")
+  diskWrIops        Float    @map("disk_wr_iops")
+  rootDiskUsedMb    Int?     @map("root_disk_used_mb")
+  createdAt         DateTime @default(now()) @map("created_at")
+
+  virtualMachine VirtualMachine @relation(fields: [virtualMachineId], references: [id], onDelete: Cascade)
+
+  @@unique([virtualMachineId, sampledAt])
+  @@index([virtualMachineId, sampledAt])
+  @@map("vm_metric_samples")
+}
+
+model VmStatusEvent {
+  id               String             @id @default(uuid())
+  virtualMachineId String             @map("virtual_machine_id")
+  opennebulaVmId   Int                @map("opennebula_vm_id")
+  eventType        VmStatusEventType  @map("event_type")
+  source           String             @default("PORTAL")
+  action           VmLifecycleAction?
+  previousStatus   VmRuntimeStatus?   @map("previous_status")
+  newStatus        VmRuntimeStatus    @map("new_status")
+  lcmState         String?            @map("lcm_state")
+  ipAddress        String?            @map("ip_address")
+  message          String?
+  failureCode      String?            @map("failure_code")
+  failureDetails   String?            @map("failure_details")
+  createdAt        DateTime           @default(now()) @map("created_at")
+
+  virtualMachine VirtualMachine @relation(fields: [virtualMachineId], references: [id], onDelete: Cascade)
+
+  @@index([virtualMachineId, createdAt])
+  @@map("vm_status_events")
 }

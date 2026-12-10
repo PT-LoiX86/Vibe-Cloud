@@ -6,15 +6,19 @@ import {
   performVmAction,
   listAllVmsFromPool,
 } from "../integrations/opennebula/provisioning.service.js";
+import { fetchActiveVmMetricsFromPool } from "../integrations/opennebula/monitoring.service.js";
 import { recordAudit } from "../services/audit.service.js";
+import { recordVmStatusEvent } from "../services/vm-status-event.service.js";
 
 const PROVISION_TIMEOUT_MS = 5 * 60 * 1000;
 const LIFECYCLE_TIMEOUT_MS = 3 * 60 * 1000;
 const RECONCILE_INTERVAL_MS = 15 * 1000;
+const METRICS_SAMPLE_INTERVAL_MS = 30 * 1000;
 
 const resizeTriggeredOps = new Set();
 let isTickRunning = false;
 let lastReconcileAt = 0;
+let lastMetricsSampleAt = 0;
 
 function formatFullFailureMessage(err) {
   const parts = [err.message];
@@ -138,8 +142,8 @@ async function processProvisioningOperation(op) {
 
         resizeTriggeredOps.delete(op.id);
 
-        // Promote VM to virtual_machines and delete the completed provisioning status record
-        await prisma.$transaction([
+        // Promote VM to virtual_machines and wipe the completed provisioning status row
+        const [vmRecord] = await prisma.$transaction([
           prisma.virtualMachine.upsert({
             where: { opennebulaVmId: op.opennebulaVmId },
             update: {
@@ -173,6 +177,18 @@ async function processProvisioningOperation(op) {
             where: { id: op.id },
           }),
         ]);
+
+        await recordVmStatusEvent({
+          virtualMachineId: vmRecord.id,
+          opennebulaVmId: op.opennebulaVmId,
+          eventType: "PROVISIONED",
+          source: "PORTAL",
+          previousStatus: null,
+          newStatus: "ACTIVE",
+          lcmState: status.lcmLabel || "RUNNING",
+          ipAddress: status.ipAddress,
+          message: `VM "${op.requestedName}" provisioned (${op.vcpu} vCPU, ${op.memoryMb} MB RAM, ${op.rootDiskGb} GB disk) and reached RUNNING state.`,
+        });
 
         await recordAudit({
           actorUserId: op.userId,
@@ -225,6 +241,8 @@ async function processProvisioningOperation(op) {
 }
 
 async function processLifecycleOperation(op) {
+  const previousStatus = op.virtualMachine?.status || null;
+
   if (op.status === "PENDING") {
     const claimed = await prisma.vmLifecycleOperation.updateMany({
       where: { id: op.id, status: "PENDING" },
@@ -244,16 +262,33 @@ async function processLifecycleOperation(op) {
         data: { status: "IN_PROGRESS" },
       });
     } catch (err) {
+      const fullFailure = formatFullFailureMessage(err);
+      const failureCode = err.oneErrorCode
+        ? `ONE_${err.oneErrorCode}`
+        : "LIFECYCLE_ACTION_FAILED";
+
       await prisma.vmLifecycleOperation.update({
         where: { id: op.id },
         data: {
           status: "FAILED",
-          failureCode: err.oneErrorCode
-            ? `ONE_${err.oneErrorCode}`
-            : "LIFECYCLE_ACTION_FAILED",
-          failureMessage: formatFullFailureMessage(err),
+          failureCode,
+          failureMessage: fullFailure,
           completedAt: new Date(),
         },
+      });
+
+      await recordVmStatusEvent({
+        virtualMachineId: op.virtualMachineId,
+        opennebulaVmId: op.opennebulaVmId,
+        eventType: "ACTION_FAILED",
+        source: "PORTAL",
+        action: op.action,
+        previousStatus,
+        newStatus: previousStatus || "ERROR",
+        lcmState: op.virtualMachine?.lcmState || null,
+        message: `Failed to submit ${op.action}: ${err.message}`,
+        failureCode,
+        failureDetails: fullFailure,
       });
 
       await recordAudit({
@@ -274,7 +309,7 @@ async function processLifecycleOperation(op) {
         op.opennebulaVmId,
       );
 
-      // 1. TERMINATE: soft-delete VM, wipe private key, and delete all status records for this VM
+      // 1. TERMINATE: soft-delete VM, wipe private key, wipe ephemeral status rows, keep VmStatusEvent & VmMetricSample
       if (op.action === "TERMINATE") {
         if (live.state === 6 || live.failureCode === "VM_NOT_FOUND") {
           await prisma.$transaction([
@@ -299,6 +334,19 @@ async function processLifecycleOperation(op) {
             }),
           ]);
 
+          await recordVmStatusEvent({
+            virtualMachineId: op.virtualMachineId,
+            opennebulaVmId: op.opennebulaVmId,
+            eventType: "TERMINATED",
+            source: "PORTAL",
+            action: "TERMINATE",
+            previousStatus,
+            newStatus: "TERMINATED",
+            lcmState: "DONE",
+            ipAddress: null,
+            message: "VM permanently terminated and resources released.",
+          });
+
           await recordAudit({
             actorUserId: op.userId,
             targetType: "VirtualMachine",
@@ -310,9 +358,10 @@ async function processLifecycleOperation(op) {
         }
       }
 
-      // 2. STOP / FORCE_STOP: completes once OpenNebula reaches UNDEPLOYED (state 9)
+      // 2. STOP / FORCE_STOP: completes once OpenNebula reaches UNDEPLOYED (9), POWEROFF (8), or STOPPED (4)
       if (op.action === "STOP" || op.action === "FORCE_STOP") {
         if (live.state === 9 || live.state === 8 || live.state === 4) {
+          const nextIp = live.state === 9 ? null : live.ipAddress;
           await prisma.$transaction([
             prisma.vmLifecycleOperation.update({
               where: { id: op.id },
@@ -323,11 +372,27 @@ async function processLifecycleOperation(op) {
               data: {
                 status: live.dbStatus,
                 lcmState: live.stateLabel,
-                ipAddress: live.state === 9 ? null : live.ipAddress,
+                ipAddress: nextIp,
                 lastSyncedAt: new Date(),
               },
             }),
           ]);
+
+          await recordVmStatusEvent({
+            virtualMachineId: op.virtualMachineId,
+            opennebulaVmId: op.opennebulaVmId,
+            eventType: "ACTION_COMPLETED",
+            source: "PORTAL",
+            action: op.action,
+            previousStatus,
+            newStatus: live.dbStatus,
+            lcmState: live.stateLabel,
+            ipAddress: nextIp,
+            message:
+              op.action === "FORCE_STOP"
+                ? "VM force-stopped and compute resources released."
+                : "VM stopped gracefully and compute resources released.",
+          });
 
           await recordAudit({
             actorUserId: op.userId,
@@ -340,7 +405,7 @@ async function processLifecycleOperation(op) {
         }
       }
 
-      // 3. START: completes once VM returns to ACTIVE (state 3) & RUNNING (lcmState 3)
+      // 3. START: completes once VM returns to ACTIVE (3) & RUNNING (3)
       if (op.action === "START") {
         if (live.state === 3 && live.lcmState === 3) {
           await prisma.$transaction([
@@ -359,6 +424,21 @@ async function processLifecycleOperation(op) {
             }),
           ]);
 
+          await recordVmStatusEvent({
+            virtualMachineId: op.virtualMachineId,
+            opennebulaVmId: op.opennebulaVmId,
+            eventType: "ACTION_COMPLETED",
+            source: "PORTAL",
+            action: "START",
+            previousStatus,
+            newStatus: "ACTIVE",
+            lcmState: "RUNNING",
+            ipAddress: live.ipAddress,
+            message: live.ipAddress
+              ? `VM started and is running at ${live.ipAddress}.`
+              : "VM started and reached RUNNING state.",
+          });
+
           await recordAudit({
             actorUserId: op.userId,
             targetType: "VirtualMachine",
@@ -370,7 +450,7 @@ async function processLifecycleOperation(op) {
         }
       }
 
-      // 4. REBOOT / FORCE_REBOOT: allow 3s for hypervisor reset, then confirm ACTIVE/RUNNING
+      // 4. REBOOT / FORCE_REBOOT
       if (op.action === "REBOOT" || op.action === "FORCE_REBOOT") {
         const elapsedMs = Date.now() - op.updatedAt.getTime();
         if (elapsedMs >= 3000 && live.state === 3 && live.lcmState === 3) {
@@ -390,6 +470,22 @@ async function processLifecycleOperation(op) {
             }),
           ]);
 
+          await recordVmStatusEvent({
+            virtualMachineId: op.virtualMachineId,
+            opennebulaVmId: op.opennebulaVmId,
+            eventType: "ACTION_COMPLETED",
+            source: "PORTAL",
+            action: op.action,
+            previousStatus,
+            newStatus: "ACTIVE",
+            lcmState: "RUNNING",
+            ipAddress: live.ipAddress,
+            message:
+              op.action === "FORCE_REBOOT"
+                ? "VM force-rebooted and returned to RUNNING state."
+                : "VM rebooted cleanly and returned to RUNNING state.",
+          });
+
           await recordAudit({
             actorUserId: op.userId,
             targetType: "VirtualMachine",
@@ -402,29 +498,57 @@ async function processLifecycleOperation(op) {
       }
 
       if (live.outcome === "FAILED" && op.action !== "TERMINATE") {
+        const failMsg =
+          live.failureMessage || `VM entered error state during ${op.action}.`;
         await prisma.vmLifecycleOperation.update({
           where: { id: op.id },
           data: {
             status: "FAILED",
             failureCode: live.failureCode || "LIFECYCLE_FAILED",
-            failureMessage:
-              live.failureMessage ||
-              `VM entered error state during ${op.action}.`,
+            failureMessage: failMsg,
             completedAt: new Date(),
           },
+        });
+
+        await recordVmStatusEvent({
+          virtualMachineId: op.virtualMachineId,
+          opennebulaVmId: op.opennebulaVmId,
+          eventType: "ACTION_FAILED",
+          source: "PORTAL",
+          action: op.action,
+          previousStatus,
+          newStatus: live.dbStatus || "ERROR",
+          lcmState: live.lcmLabel || null,
+          message: failMsg,
+          failureCode: live.failureCode || "LIFECYCLE_FAILED",
+          failureDetails: failMsg,
         });
         return;
       }
 
       if (Date.now() - op.createdAt.getTime() > LIFECYCLE_TIMEOUT_MS) {
+        const timeoutMsg = `Timed out waiting for VM #${op.opennebulaVmId} to complete ${op.action}.`;
         await prisma.vmLifecycleOperation.update({
           where: { id: op.id },
           data: {
             status: "FAILED",
             failureCode: "LIFECYCLE_TIMEOUT",
-            failureMessage: `Timed out waiting for VM #${op.opennebulaVmId} to complete ${op.action}.`,
+            failureMessage: timeoutMsg,
             completedAt: new Date(),
           },
+        });
+
+        await recordVmStatusEvent({
+          virtualMachineId: op.virtualMachineId,
+          opennebulaVmId: op.opennebulaVmId,
+          eventType: "ACTION_FAILED",
+          source: "PORTAL",
+          action: op.action,
+          previousStatus,
+          newStatus: previousStatus || "ERROR",
+          message: timeoutMsg,
+          failureCode: "LIFECYCLE_TIMEOUT",
+          failureDetails: timeoutMsg,
         });
       }
     } catch (err) {
@@ -480,6 +604,18 @@ async function reconcileExternalVmStates() {
           where: { virtualMachineId: vm.id },
         }),
       ]);
+
+      await recordVmStatusEvent({
+        virtualMachineId: vm.id,
+        opennebulaVmId: vm.opennebulaVmId,
+        eventType: "TERMINATED",
+        source: "OPENNEBULA_SYNC",
+        previousStatus: vm.status,
+        newStatus: "TERMINATED",
+        lcmState: "DONE",
+        ipAddress: null,
+        message: "VM termination detected via OpenNebula state sync.",
+      });
       continue;
     }
 
@@ -501,13 +637,76 @@ async function reconcileExternalVmStates() {
           lastSyncedAt: new Date(),
         },
       });
+
+      if (vm.status !== live.dbStatus) {
+        await recordVmStatusEvent({
+          virtualMachineId: vm.id,
+          opennebulaVmId: vm.opennebulaVmId,
+          eventType: "EXTERNAL_STATE_CHANGE",
+          source: "OPENNEBULA_SYNC",
+          previousStatus: vm.status,
+          newStatus: live.dbStatus,
+          lcmState: nextLcm,
+          ipAddress: nextIp,
+          message: `Runtime state changed from ${vm.status} to ${live.dbStatus} (${nextLcm}) in OpenNebula.`,
+          failureCode: live.failureCode || null,
+          failureDetails: live.failureMessage || null,
+        });
+      }
     }
+  }
+}
+
+async function sampleActiveVmMetrics() {
+  const activeVms = await prisma.virtualMachine.findMany({
+    where: { status: "ACTIVE" },
+    select: {
+      id: true,
+      opennebulaVmId: true,
+      memoryMb: true,
+    },
+  });
+  if (activeVms.length === 0) return;
+
+  const metricsMap = await fetchActiveVmMetricsFromPool();
+  const rows = [];
+
+  for (const vm of activeVms) {
+    const sample = metricsMap.get(vm.opennebulaVmId);
+    if (!sample) continue;
+
+    rows.push({
+      virtualMachineId: vm.id,
+      opennebulaVmId: vm.opennebulaVmId,
+      sampledAt: sample.sampledAt,
+      cpuPercent: sample.cpuPercent,
+      memoryUsedMb: sample.memoryUsedMb,
+      memoryAllocatedMb: vm.memoryMb || sample.memoryAllocatedMb,
+      netRxBytes: sample.netRxBytes,
+      netTxBytes: sample.netTxBytes,
+      netRxBps: sample.netRxBps,
+      netTxBps: sample.netTxBps,
+      diskRdBytes: sample.diskRdBytes,
+      diskWrBytes: sample.diskWrBytes,
+      diskRdBps: sample.diskRdBps,
+      diskWrBps: sample.diskWrBps,
+      diskRdIops: sample.diskRdIops,
+      diskWrIops: sample.diskWrIops,
+      rootDiskUsedMb: sample.rootDiskUsedMb,
+    });
+  }
+
+  if (rows.length > 0) {
+    await prisma.vmMetricSample.createMany({
+      data: rows,
+      skipDuplicates: true,
+    });
   }
 }
 
 export function startProvisioningWorker(intervalMs = 3000) {
   console.log(
-    `Provisioning & lifecycle worker started (polling every ${intervalMs}ms).`,
+    `Provisioning, lifecycle & telemetry worker started (tick=${intervalMs}ms, metrics=${METRICS_SAMPLE_INTERVAL_MS}ms).`,
   );
   setInterval(async () => {
     if (isTickRunning) return;
@@ -550,6 +749,7 @@ export function startProvisioningWorker(intervalMs = 3000) {
         take: 15,
         include: {
           user: { select: { opennebulaUsername: true } },
+          virtualMachine: { select: { status: true, lcmState: true } },
         },
       });
 
@@ -560,6 +760,15 @@ export function startProvisioningWorker(intervalMs = 3000) {
       if (Date.now() - lastReconcileAt >= RECONCILE_INTERVAL_MS) {
         lastReconcileAt = Date.now();
         await reconcileExternalVmStates();
+      }
+
+      if (Date.now() - lastMetricsSampleAt >= METRICS_SAMPLE_INTERVAL_MS) {
+        lastMetricsSampleAt = Date.now();
+        try {
+          await sampleActiveVmMetrics();
+        } catch (metricsErr) {
+          console.error("VM metrics sampling error:", metricsErr.message);
+        }
       }
     } catch (err) {
       console.error("Background worker tick failed:", err.message);

@@ -12,6 +12,8 @@ import {
   getInfrastructureCapacity,
 } from "../integrations/opennebula/inventory.service.js";
 import { recordAudit } from "../services/audit.service.js";
+import { fetchVmMonitoringBackfill } from "../integrations/opennebula/monitoring.service.js";
+import { recordVmStatusEvent } from "../services/vm-status-event.service.js";
 
 const router = Router();
 
@@ -475,6 +477,19 @@ router.post("/vms/:id/actions", requireActiveUser, async (req, res) => {
     metadata: { operationId: operation.id, vmName: vm.name },
   });
 
+  await recordVmStatusEvent({
+    virtualMachineId: vm.id,
+    opennebulaVmId: vm.opennebulaVmId,
+    eventType: "ACTION_REQUESTED",
+    source: "PORTAL",
+    action,
+    previousStatus: vm.status,
+    newStatus: vm.status,
+    lcmState: vm.lcmState,
+    ipAddress: vm.ipAddress,
+    message: `User requested ${action.replace("_", " ").toLowerCase()} on "${vm.name}".`,
+  });
+
   return res.status(202).json({ operation });
 });
 
@@ -528,5 +543,259 @@ router.get(
     return res.json({ operation });
   },
 );
+
+const RANGE_TO_MS = {
+  "15m": 15 * 60 * 1000,
+  "1h": 60 * 60 * 1000,
+  "6h": 6 * 60 * 60 * 1000,
+  "24h": 24 * 60 * 60 * 1000,
+  "7d": 7 * 24 * 60 * 60 * 1000,
+  all: null,
+};
+
+function downsampleArray(items, maxPoints = 240) {
+  if (items.length <= maxPoints) return items;
+  const step = (items.length - 1) / (maxPoints - 1);
+  const out = [];
+  for (let i = 0; i < maxPoints; i += 1) {
+    out.push(items[Math.round(i * step)]);
+  }
+  return out;
+}
+
+function serializeMetricSample(s, vcpu) {
+  const memAlloc = s.memoryAllocatedMb || 1;
+  const memoryUsedPct = Number(
+    Math.min(100, (s.memoryUsedMb / memAlloc) * 100).toFixed(1),
+  );
+  const cpuNormalizedPct = Number(
+    Math.min(100, s.cpuPercent / Math.max(1, vcpu || 1)).toFixed(1),
+  );
+
+  return {
+    sampledAt: s.sampledAt.toISOString(),
+    cpuPercent: s.cpuPercent,
+    cpuNormalizedPct,
+    memoryUsedMb: s.memoryUsedMb,
+    memoryAllocatedMb: s.memoryAllocatedMb,
+    memoryUsedPct,
+    netRxBytes: Number(s.netRxBytes),
+    netTxBytes: Number(s.netTxBytes),
+    netRxKbps: Number((s.netRxBps / 1024).toFixed(2)),
+    netTxKbps: Number((s.netTxBps / 1024).toFixed(2)),
+    diskRdBytes: Number(s.diskRdBytes),
+    diskWrBytes: Number(s.diskWrBytes),
+    diskRdKbps: Number((s.diskRdBps / 1024).toFixed(2)),
+    diskWrKbps: Number((s.diskWrBps / 1024).toFixed(2)),
+    diskRdIops: s.diskRdIops,
+    diskWrIops: s.diskWrIops,
+    rootDiskUsedMb: s.rootDiskUsedMb,
+  };
+}
+
+router.get("/vms/:id/monitoring", requireActiveUser, async (req, res) => {
+  const user = req.currentUser;
+  const vm = await prisma.virtualMachine.findFirst({
+    where: { id: req.params.id, userId: user.id },
+    select: {
+      id: true,
+      opennebulaVmId: true,
+      name: true,
+      status: true,
+      lcmState: true,
+      vcpu: true,
+      cpuCapacity: true,
+      memoryMb: true,
+      rootDiskGb: true,
+      terminatedAt: true,
+      lastSyncedAt: true,
+    },
+  });
+
+  if (!vm) {
+    return res.status(404).json({ error: "Virtual machine not found." });
+  }
+
+  const rawRange = String(req.query.range || "1h").toLowerCase();
+  const range = Object.prototype.hasOwnProperty.call(RANGE_TO_MS, rawRange)
+    ? rawRange
+    : "1h";
+
+  // Best-effort backfill from OpenNebula's native rolling buffer if DB has no samples yet
+  const existingCount = await prisma.vmMetricSample.count({
+    where: { virtualMachineId: vm.id },
+  });
+
+  if (
+    existingCount === 0 &&
+    vm.status !== "TERMINATED" &&
+    user.opennebulaUsername
+  ) {
+    try {
+      const backfill = await fetchVmMonitoringBackfill(
+        user.opennebulaUsername,
+        vm.opennebulaVmId,
+        vm.memoryMb,
+      );
+      if (backfill.length > 0) {
+        await prisma.vmMetricSample.createMany({
+          data: backfill.map((s) => ({
+            virtualMachineId: vm.id,
+            opennebulaVmId: vm.opennebulaVmId,
+            sampledAt: s.sampledAt,
+            cpuPercent: s.cpuPercent,
+            memoryUsedMb: s.memoryUsedMb,
+            memoryAllocatedMb: vm.memoryMb || s.memoryAllocatedMb,
+            netRxBytes: s.netRxBytes,
+            netTxBytes: s.netTxBytes,
+            netRxBps: s.netRxBps,
+            netTxBps: s.netTxBps,
+            diskRdBytes: s.diskRdBytes,
+            diskWrBytes: s.diskWrBytes,
+            diskRdBps: s.diskRdBps,
+            diskWrBps: s.diskWrBps,
+            diskRdIops: s.diskRdIops,
+            diskWrIops: s.diskWrIops,
+            rootDiskUsedMb: s.rootDiskUsedMb,
+          })),
+          skipDuplicates: true,
+        });
+      }
+    } catch (err) {
+      console.warn(
+        `Monitoring backfill skipped for VM #${vm.opennebulaVmId}:`,
+        err.message,
+      );
+    }
+  }
+
+  const windowMs = RANGE_TO_MS[range];
+  const where = {
+    virtualMachineId: vm.id,
+    ...(windowMs
+      ? { sampledAt: { gte: new Date(Date.now() - windowMs) } }
+      : {}),
+  };
+
+  const [rawSamples, latestRow] = await Promise.all([
+    prisma.vmMetricSample.findMany({
+      where,
+      orderBy: { sampledAt: "asc" },
+    }),
+    prisma.vmMetricSample.findFirst({
+      where: { virtualMachineId: vm.id },
+      orderBy: { sampledAt: "desc" },
+    }),
+  ]);
+
+  const sampled = downsampleArray(rawSamples, 240);
+  const series = sampled.map((s) => serializeMetricSample(s, vm.vcpu));
+  const latest = latestRow ? serializeMetricSample(latestRow, vm.vcpu) : null;
+
+  return res.json({
+    vm,
+    range,
+    totalSamples: rawSamples.length,
+    guestAgentAvailable: false,
+    latest,
+    series,
+  });
+});
+
+router.get("/vms/:id/status-history", requireActiveUser, async (req, res) => {
+  const user = req.currentUser;
+  const vm = await prisma.virtualMachine.findFirst({
+    where: { id: req.params.id, userId: user.id },
+    select: {
+      id: true,
+      opennebulaVmId: true,
+      name: true,
+      status: true,
+      lcmState: true,
+      ipAddress: true,
+      createdAt: true,
+      terminatedAt: true,
+    },
+  });
+
+  if (!vm) {
+    return res.status(404).json({ error: "Virtual machine not found." });
+  }
+
+  const limit = Math.min(100, Math.max(1, Number(req.query.limit || 25)));
+  const offset = Math.max(0, Number(req.query.offset || 0));
+  const filter = String(req.query.filter || "ALL").toUpperCase();
+
+  const where = { virtualMachineId: vm.id };
+  if (filter === "LIFECYCLE") {
+    where.eventType = {
+      in: ["PROVISIONED", "ACTION_REQUESTED", "ACTION_COMPLETED", "TERMINATED"],
+    };
+  } else if (filter === "SYNC") {
+    where.source = "OPENNEBULA_SYNC";
+  } else if (filter === "ERRORS") {
+    where.OR = [
+      { eventType: "ACTION_FAILED" },
+      { newStatus: "ERROR" },
+      { failureCode: { not: null } },
+    ];
+  }
+
+  const [events, total] = await Promise.all([
+    prisma.vmStatusEvent.findMany({
+      where,
+      orderBy: { createdAt: "desc" },
+      take: limit,
+      skip: offset,
+    }),
+    prisma.vmStatusEvent.count({ where }),
+  ]);
+
+  // Baseline fallback for VMs created before Slice 2 so history is never empty
+  if (total === 0 && offset === 0 && filter === "ALL") {
+    const baseline = [];
+    if (vm.terminatedAt) {
+      baseline.push({
+        id: `baseline-term-${vm.id}`,
+        eventType: "TERMINATED",
+        source: "PORTAL",
+        action: "TERMINATE",
+        previousStatus: null,
+        newStatus: "TERMINATED",
+        lcmState: "DONE",
+        ipAddress: null,
+        message: "VM terminated (recorded before Slice 2 event logging).",
+        failureCode: null,
+        failureDetails: null,
+        createdAt: vm.terminatedAt.toISOString(),
+      });
+    }
+    baseline.push({
+      id: `baseline-created-${vm.id}`,
+      eventType: "PROVISIONED",
+      source: "PORTAL",
+      action: null,
+      previousStatus: null,
+      newStatus: "ACTIVE",
+      lcmState: "RUNNING",
+      ipAddress: vm.ipAddress,
+      message: `VM "${vm.name}" created (baseline record).`,
+      failureCode: null,
+      failureDetails: null,
+      createdAt: vm.createdAt.toISOString(),
+    });
+    return res.json({
+      events: baseline,
+      total: baseline.length,
+      hasMore: false,
+    });
+  }
+
+  return res.json({
+    events,
+    total,
+    hasMore: offset + events.length < total,
+  });
+});
 
 export default router;

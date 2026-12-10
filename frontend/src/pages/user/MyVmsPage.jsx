@@ -25,6 +25,8 @@ import {
   StatusBadge,
   LIFECYCLE_ACTION_LABELS,
 } from "../../components/StatusBadge.jsx";
+import { VmMonitoringPanel } from "../../components/VmMonitoringPanel.jsx";
+import { VmStatusHistory } from "../../components/VmStatusHistory.jsx";
 
 export function MyVmsPage({ onNavigate }) {
   const [vms, setVms] = useState([]);
@@ -268,15 +270,6 @@ export function MyVmsPage({ onNavigate }) {
                 <span className="text-xs font-mono text-slate-500 bg-slate-100 px-2 py-0.5 rounded">
                   ONE ID #{selectedVm.opennebulaVmId}
                 </span>
-                {selectedVm.hasManagedKey && !isTerminated && (
-                  <span
-                    title={`Portal Key Vault Fingerprint: ${selectedVm.keyFingerprint}`}
-                    className="inline-flex items-center gap-1 text-[11px] font-medium text-indigo-700 bg-indigo-50 border border-indigo-100 px-2 py-0.5 rounded-full"
-                  >
-                    <ShieldCheck className="w-3 h-3" />
-                    Console Key Ready
-                  </span>
-                )}
               </div>
               <p className="text-xs text-slate-500">
                 {selectedVm.operatingSystem?.name}
@@ -562,33 +555,9 @@ export function MyVmsPage({ onNavigate }) {
           </div>
         )}
 
-        {/* VM Status & Monitoring Slot (Slice 2 Target) */}
-        <div className="bg-white border border-slate-200 rounded-2xl p-6 space-y-3">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div>
-              <h2 className="text-base font-bold text-slate-900 inline-flex items-center gap-2">
-                <Activity className="w-4 h-4 text-indigo-600" />
-                VM Status &amp; Resource Monitoring
-              </h2>
-              <p className="text-xs text-slate-500 mt-0.5">
-                Current runtime state:{" "}
-                <strong className="text-slate-700">{selectedVm.status}</strong>{" "}
-                ({selectedVm.lcmState || "N/A"})
-              </p>
-            </div>
-          </div>
-
-          <div className="rounded-xl border border-dashed border-slate-300 bg-slate-50/70 p-6 text-center space-y-1">
-            <div className="text-xs font-semibold text-slate-700">
-              Live &amp; All-Time Telemetry Charts (Slice 2)
-            </div>
-            <p className="text-xs text-slate-500 max-w-md mx-auto">
-              CPU utilization, memory usage, network throughput, disk I/O
-              charts, and the All-Time Status history viewer will render here
-              for this VM.
-            </p>
-          </div>
-        </div>
+        {/* VM Resource Monitoring & All-Time Status History */}
+        <VmMonitoringPanel vm={selectedVm} />
+        <VmStatusHistory vm={selectedVm} />
 
         {renderConfirmModal()}
       </div>
@@ -691,12 +660,6 @@ export function MyVmsPage({ onNavigate }) {
                     <span className="text-xs font-mono text-slate-500 bg-slate-100 px-2 py-0.5 rounded">
                       ONE ID #{vm.opennebulaVmId}
                     </span>
-                    {vm.hasManagedKey && !isTerminated && (
-                      <span className="inline-flex items-center gap-1 text-[11px] font-medium text-indigo-700 bg-indigo-50 border border-indigo-100 px-2 py-0.5 rounded-full">
-                        <ShieldCheck className="w-3 h-3" />
-                        Console Key Ready
-                      </span>
-                    )}
                   </div>
                   <div className="text-xs text-slate-500">
                     {vm.operatingSystem?.name} • {vm.vcpu} vCPU • {vm.memoryMb}{" "}
