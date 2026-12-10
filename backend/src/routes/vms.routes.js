@@ -626,11 +626,16 @@ router.get("/vms/:id/monitoring", requireActiveUser, async (req, res) => {
     where: { virtualMachineId: vm.id },
   });
 
-  if (
-    existingCount === 0 &&
-    vm.status !== "TERMINATED" &&
-    user.opennebulaUsername
-  ) {
+  const latestExisting = await prisma.vmMetricSample.findFirst({
+    where: { virtualMachineId: vm.id },
+    orderBy: { sampledAt: "desc" },
+    select: { sampledAt: true },
+  });
+
+  const isStaleOrEmpty =
+    !latestExisting || Date.now() - latestExisting.sampledAt.getTime() > 60_000;
+
+  if (isStaleOrEmpty && vm.status === "ACTIVE" && user.opennebulaUsername) {
     try {
       const backfill = await fetchVmMonitoringBackfill(
         user.opennebulaUsername,

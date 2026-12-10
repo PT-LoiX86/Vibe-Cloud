@@ -19,7 +19,7 @@ const EVENT_TYPE_LABELS = {
   TERMINATED: "Terminated",
 };
 
-export function VmStatusHistory({ vm }) {
+export function VmStatusHistory({ vm, apiBasePath = "/api/vms" }) {
   const [filter, setFilter] = useState("ALL");
   const [events, setEvents] = useState([]);
   const [total, setTotal] = useState(0);
@@ -34,7 +34,7 @@ export function VmStatusHistory({ vm }) {
       else setLoading(true);
       try {
         const res = await apiFetch(
-          `/api/vms/${vm.id}/status-history?filter=${encodeURIComponent(filter)}&limit=20&offset=${offset}`,
+          `${apiBasePath}/${vm.id}/status-history?filter=${encodeURIComponent(filter)}&limit=20&offset=${offset}`,
         );
         setEvents((prev) => (append ? [...prev, ...res.events] : res.events));
         setTotal(res.total);
@@ -44,7 +44,7 @@ export function VmStatusHistory({ vm }) {
         setLoadingMore(false);
       }
     },
-    [vm.id, filter],
+    [apiBasePath, vm.id, filter],
   );
 
   // Re-fetch when VM changes, filter changes, or VM status / activeOperation updates

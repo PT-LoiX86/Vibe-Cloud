@@ -355,3 +355,23 @@ model VmStatusEvent {
   @@index([virtualMachineId, createdAt])
   @@map("vm_status_events")
 }
+
+model HostMetricSample {
+  id                String   @id @default(uuid())
+  opennebulaHostId  Int      @map("opennebula_host_id")
+  hostName          String   @map("host_name")
+  stateCode         Int      @map("state_code")
+  runningVms        Int      @map("running_vms")
+  totalMemoryMb     Int      @map("total_memory_mb")
+  allocatedMemoryMb Int      @map("allocated_memory_mb")
+  usedMemoryMb      Int      @map("used_memory_mb")
+  totalCpuUnits     Int      @map("total_cpu_units")
+  allocatedCpuUnits Int      @map("allocated_cpu_units")
+  usedCpuUnits      Int      @map("used_cpu_units")
+  sampledAt         DateTime @map("sampled_at")
+  createdAt         DateTime @default(now()) @map("created_at")
+
+  @@unique([opennebulaHostId, sampledAt])
+  @@index([opennebulaHostId, sampledAt])
+  @@map("host_metric_samples")
+}

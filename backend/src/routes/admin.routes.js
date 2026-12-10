@@ -8,6 +8,13 @@ import {
 } from "../integrations/opennebula/identity.service.js";
 import { getInfrastructureCapacity } from "../integrations/opennebula/inventory.service.js";
 import { recordAudit } from "../services/audit.service.js";
+import {
+  RANGE_TO_MS,
+  downsampleArray,
+  serializeMetricSample,
+  fetchVmMonitoringBackfill,
+} from "../integrations/opennebula/monitoring.service.js";
+import { recordVmStatusEvent } from "../services/vm-status-event.service.js";
 
 const router = Router();
 
@@ -54,11 +61,9 @@ router.post("/admin/users/:id/activate", requireAdmin, async (req, res) => {
   }
 
   if (targetUser.accountStatus === "PENDING_EMAIL_VERIFICATION") {
-    return res
-      .status(400)
-      .json({
-        error: "Cannot activate an account whose email is not verified yet.",
-      });
+    return res.status(400).json({
+      error: "Cannot activate an account whose email is not verified yet.",
+    });
   }
 
   if (targetUser.accountStatus === "ACTIVE" && targetUser.opennebulaUserId) {
@@ -258,11 +263,9 @@ router.get("/admin/resources", requireAdmin, async (req, res) => {
     const capacity = await getInfrastructureCapacity();
     return res.json(capacity);
   } catch (err) {
-    return res
-      .status(502)
-      .json({
-        error: `Failed to query OpenNebula infrastructure: ${err.message}`,
-      });
+    return res.status(502).json({
+      error: `Failed to query OpenNebula infrastructure: ${err.message}`,
+    });
   }
 });
 
@@ -290,6 +293,517 @@ router.get("/admin/provisioning-operations", requireAdmin, async (req, res) => {
   ]);
 
   return res.json({ operations, lifecycleOperations });
+});
+
+function serializeHostSample(s) {
+  const totalCpu = s.totalCpuUnits || 1;
+  const totalMem = s.totalMemoryMb || 1;
+  return {
+    sampledAt: s.sampledAt.toISOString(),
+    opennebulaHostId: s.opennebulaHostId,
+    hostName: s.hostName,
+    runningVms: s.runningVms,
+    totalCpuUnits: s.totalCpuUnits,
+    allocatedCpuUnits: s.allocatedCpuUnits,
+    usedCpuUnits: s.usedCpuUnits,
+    allocatedCpuPct: Number(
+      ((s.allocatedCpuUnits / totalCpu) * 100).toFixed(1),
+    ),
+    usedCpuPct: Number(((s.usedCpuUnits / totalCpu) * 100).toFixed(1)),
+    totalMemoryMb: s.totalMemoryMb,
+    allocatedMemoryMb: s.allocatedMemoryMb,
+    usedMemoryMb: s.usedMemoryMb,
+    allocatedMemoryPct: Number(
+      ((s.allocatedMemoryMb / totalMem) * 100).toFixed(1),
+    ),
+    usedMemoryPct: Number(((s.usedMemoryMb / totalMem) * 100).toFixed(1)),
+  };
+}
+
+router.get("/admin/monitoring/system", requireAdmin, async (req, res) => {
+  const rawRange = String(req.query.range || "1h").toLowerCase();
+  const range = Object.prototype.hasOwnProperty.call(RANGE_TO_MS, rawRange)
+    ? rawRange
+    : "1h";
+
+  try {
+    const infra = await getInfrastructureCapacity();
+
+    // Ensure at least the current live host sample exists in history
+    if (infra.hosts.length > 0) {
+      await prisma.hostMetricSample.createMany({
+        data: infra.hosts.map((h) => ({
+          opennebulaHostId: h.id,
+          hostName: h.name,
+          stateCode: h.stateCode,
+          runningVms: h.runningVms,
+          totalMemoryMb: h.totalMemoryMb,
+          allocatedMemoryMb: h.allocatedMemoryMb,
+          usedMemoryMb: h.usedMemoryMb,
+          totalCpuUnits: h.totalCpuUnits,
+          allocatedCpuUnits: h.allocatedCpuUnits,
+          usedCpuUnits: h.usedCpuUnits,
+          sampledAt: h.sampledAt,
+        })),
+        skipDuplicates: true,
+      });
+    }
+
+    const windowMs = RANGE_TO_MS[range];
+    const hostWhere = windowMs
+      ? { sampledAt: { gte: new Date(Date.now() - windowMs) } }
+      : {};
+
+    const [
+      rawHostSamples,
+      vmStatusGroups,
+      activeUsersCount,
+      latestActiveSamples,
+    ] = await Promise.all([
+      prisma.hostMetricSample.findMany({
+        where: hostWhere,
+        orderBy: { sampledAt: "asc" },
+      }),
+      prisma.virtualMachine.groupBy({
+        by: ["status"],
+        _count: { _all: true },
+      }),
+      prisma.user.count({
+        where: { accountStatus: "ACTIVE", role: "USER" },
+      }),
+      prisma.vmMetricSample.findMany({
+        where: { virtualMachine: { status: "ACTIVE" } },
+        orderBy: { sampledAt: "desc" },
+        distinct: ["virtualMachineId"],
+        include: {
+          virtualMachine: {
+            select: {
+              id: true,
+              name: true,
+              opennebulaVmId: true,
+              vcpu: true,
+              memoryMb: true,
+              rootDiskGb: true,
+              ipAddress: true,
+              user: { select: { id: true, username: true, email: true } },
+              operatingSystem: { select: { name: true } },
+            },
+          },
+        },
+      }),
+    ]);
+
+    const hostSeries = downsampleArray(rawHostSamples, 240).map(
+      serializeHostSample,
+    );
+
+    const fleetCounts = {
+      ACTIVE: 0,
+      STOPPED: 0,
+      ERROR: 0,
+      TERMINATED: 0,
+      TOTAL_NON_TERMINATED: 0,
+    };
+    for (const row of vmStatusGroups) {
+      const count = row._count._all;
+      if (row.status === "ACTIVE") {
+        fleetCounts.ACTIVE += count;
+        fleetCounts.TOTAL_NON_TERMINATED += count;
+      } else if (["UNDEPLOYED", "POWEROFF", "SUSPENDED"].includes(row.status)) {
+        fleetCounts.STOPPED += count;
+        fleetCounts.TOTAL_NON_TERMINATED += count;
+      } else if (row.status === "ERROR") {
+        fleetCounts.ERROR += count;
+        fleetCounts.TOTAL_NON_TERMINATED += count;
+      } else if (row.status === "TERMINATED") {
+        fleetCounts.TERMINATED += count;
+      }
+    }
+
+    let totalNetRxKbps = 0;
+    let totalNetTxKbps = 0;
+    let totalDiskRdKbps = 0;
+    let totalDiskWrKbps = 0;
+
+    const activeVmConsumers = latestActiveSamples.map((sample) => {
+      const vm = sample.virtualMachine;
+      const metrics = serializeMetricSample(sample, vm.vcpu);
+      totalNetRxKbps += metrics.netRxKbps;
+      totalNetTxKbps += metrics.netTxKbps;
+      totalDiskRdKbps += metrics.diskRdKbps;
+      totalDiskWrKbps += metrics.diskWrKbps;
+
+      return {
+        vmId: vm.id,
+        opennebulaVmId: vm.opennebulaVmId,
+        vmName: vm.name,
+        owner: vm.user,
+        operatingSystem: vm.operatingSystem?.name || "Linux",
+        vcpu: vm.vcpu,
+        memoryMb: vm.memoryMb,
+        rootDiskGb: vm.rootDiskGb,
+        ipAddress: vm.ipAddress,
+        metrics,
+      };
+    });
+
+    activeVmConsumers.sort(
+      (a, b) =>
+        b.metrics.cpuNormalizedPct - a.metrics.cpuNormalizedPct ||
+        b.metrics.memoryUsedPct - a.metrics.memoryUsedPct,
+    );
+
+    return res.json({
+      range,
+      hosts: infra.hosts,
+      datastores: infra.datastores,
+      summary: infra.summary,
+      hostSeries,
+      fleet: {
+        ...fleetCounts,
+        activeUsersCount,
+        totalNetRxKbps: Number(totalNetRxKbps.toFixed(2)),
+        totalNetTxKbps: Number(totalNetTxKbps.toFixed(2)),
+        totalDiskRdKbps: Number(totalDiskRdKbps.toFixed(2)),
+        totalDiskWrKbps: Number(totalDiskWrKbps.toFixed(2)),
+      },
+      topConsumers: activeVmConsumers.slice(0, 10),
+    });
+  } catch (err) {
+    return res.status(502).json({
+      error: `Failed to fetch system monitoring metrics: ${err.message}`,
+    });
+  }
+});
+
+router.get("/admin/vms", requireAdmin, async (req, res) => {
+  const userId = req.query.userId ? String(req.query.userId) : undefined;
+  const statusFilter = req.query.status
+    ? String(req.query.status).toUpperCase()
+    : undefined;
+  const includeTerminated =
+    req.query.includeTerminated === "true" || statusFilter === "TERMINATED";
+
+  const where = {
+    ...(userId ? { userId } : {}),
+  };
+
+  if (statusFilter === "STOPPED") {
+    where.status = { in: ["UNDEPLOYED", "POWEROFF", "SUSPENDED"] };
+  } else if (statusFilter) {
+    where.status = statusFilter;
+  } else if (!includeTerminated) {
+    where.status = { not: "TERMINATED" };
+  }
+
+  const vms = await prisma.virtualMachine.findMany({
+    where,
+    orderBy: { createdAt: "desc" },
+    select: {
+      id: true,
+      opennebulaVmId: true,
+      name: true,
+      vcpu: true,
+      cpuCapacity: true,
+      memoryMb: true,
+      rootDiskGb: true,
+      ipAddress: true,
+      status: true,
+      lcmState: true,
+      terminatedAt: true,
+      lastSyncedAt: true,
+      createdAt: true,
+      user: {
+        select: {
+          id: true,
+          username: true,
+          email: true,
+          opennebulaUsername: true,
+        },
+      },
+      operatingSystem: {
+        select: { id: true, name: true, defaultSshUser: true },
+      },
+      vmOffering: { select: { id: true, name: true } },
+      lifecycleOperations: {
+        where: { status: { in: ["PENDING", "SUBMITTING", "IN_PROGRESS"] } },
+        orderBy: { createdAt: "desc" },
+        take: 1,
+      },
+      metricSamples: {
+        orderBy: { sampledAt: "desc" },
+        take: 1,
+      },
+    },
+  });
+
+  const formatted = vms.map(
+    ({ lifecycleOperations, metricSamples, ...vm }) => ({
+      ...vm,
+      activeOperation: lifecycleOperations[0] || null,
+      latestMetrics: metricSamples[0]
+        ? serializeMetricSample(metricSamples[0], vm.vcpu)
+        : null,
+    }),
+  );
+
+  return res.json({ virtualMachines: formatted });
+});
+
+router.get("/admin/vms/:id/monitoring", requireAdmin, async (req, res) => {
+  const vm = await prisma.virtualMachine.findUnique({
+    where: { id: req.params.id },
+    select: {
+      id: true,
+      opennebulaVmId: true,
+      name: true,
+      status: true,
+      lcmState: true,
+      vcpu: true,
+      cpuCapacity: true,
+      memoryMb: true,
+      rootDiskGb: true,
+      terminatedAt: true,
+      lastSyncedAt: true,
+      user: { select: { opennebulaUsername: true } },
+    },
+  });
+
+  if (!vm) {
+    return res.status(404).json({ error: "Virtual machine not found." });
+  }
+
+  const rawRange = String(req.query.range || "1h").toLowerCase();
+  const range = Object.prototype.hasOwnProperty.call(RANGE_TO_MS, rawRange)
+    ? rawRange
+    : "1h";
+
+  const existingCount = await prisma.vmMetricSample.count({
+    where: { virtualMachineId: vm.id },
+  });
+
+  const latestExisting = await prisma.vmMetricSample.findFirst({
+    where: { virtualMachineId: vm.id },
+    orderBy: { sampledAt: "desc" },
+    select: { sampledAt: true },
+  });
+
+  const isStaleOrEmpty =
+    !latestExisting || Date.now() - latestExisting.sampledAt.getTime() > 60_000;
+
+  if (isStaleOrEmpty && vm.status === "ACTIVE") {
+    try {
+      const actor =
+        vm.user?.opennebulaUsername ||
+        process.env.OPENNEBULA_SERVER_AUTH_USER ||
+        "portal_server";
+      const backfill = await fetchVmMonitoringBackfill(
+        actor,
+        vm.opennebulaVmId,
+        vm.memoryMb,
+      );
+      if (backfill.length > 0) {
+        await prisma.vmMetricSample.createMany({
+          data: backfill.map((s) => ({
+            virtualMachineId: vm.id,
+            opennebulaVmId: vm.opennebulaVmId,
+            sampledAt: s.sampledAt,
+            cpuPercent: s.cpuPercent,
+            memoryUsedMb: s.memoryUsedMb,
+            memoryAllocatedMb: vm.memoryMb || s.memoryAllocatedMb,
+            netRxBytes: s.netRxBytes,
+            netTxBytes: s.netTxBytes,
+            netRxBps: s.netRxBps,
+            netTxBps: s.netTxBps,
+            diskRdBytes: s.diskRdBytes,
+            diskWrBytes: s.diskWrBytes,
+            diskRdBps: s.diskRdBps,
+            diskWrBps: s.diskWrBps,
+            diskRdIops: s.diskRdIops,
+            diskWrIops: s.diskWrIops,
+            rootDiskUsedMb: s.rootDiskUsedMb,
+          })),
+          skipDuplicates: true,
+        });
+      }
+    } catch (err) {
+      console.warn(
+        `Admin monitoring backfill skipped for VM #${vm.opennebulaVmId}:`,
+        err.message,
+      );
+    }
+  }
+
+  const windowMs = RANGE_TO_MS[range];
+  const where = {
+    virtualMachineId: vm.id,
+    ...(windowMs
+      ? { sampledAt: { gte: new Date(Date.now() - windowMs) } }
+      : {}),
+  };
+
+  const [rawSamples, latestRow] = await Promise.all([
+    prisma.vmMetricSample.findMany({
+      where,
+      orderBy: { sampledAt: "asc" },
+    }),
+    prisma.vmMetricSample.findFirst({
+      where: { virtualMachineId: vm.id },
+      orderBy: { sampledAt: "desc" },
+    }),
+  ]);
+
+  const series = downsampleArray(rawSamples, 240).map((s) =>
+    serializeMetricSample(s, vm.vcpu),
+  );
+  const latest = latestRow ? serializeMetricSample(latestRow, vm.vcpu) : null;
+
+  return res.json({
+    vm,
+    range,
+    totalSamples: rawSamples.length,
+    guestAgentAvailable: false,
+    latest,
+    series,
+  });
+});
+
+router.get("/admin/vms/:id/status-history", requireAdmin, async (req, res) => {
+  const vm = await prisma.virtualMachine.findUnique({
+    where: { id: req.params.id },
+    select: {
+      id: true,
+      opennebulaVmId: true,
+      name: true,
+      status: true,
+      lcmState: true,
+      ipAddress: true,
+      createdAt: true,
+      terminatedAt: true,
+    },
+  });
+
+  if (!vm) {
+    return res.status(404).json({ error: "Virtual machine not found." });
+  }
+
+  const limit = Math.min(100, Math.max(1, Number(req.query.limit || 25)));
+  const offset = Math.max(0, Number(req.query.offset || 0));
+  const filter = String(req.query.filter || "ALL").toUpperCase();
+
+  const where = { virtualMachineId: vm.id };
+  if (filter === "LIFECYCLE") {
+    where.eventType = {
+      in: ["PROVISIONED", "ACTION_REQUESTED", "ACTION_COMPLETED", "TERMINATED"],
+    };
+  } else if (filter === "SYNC") {
+    where.source = "OPENNEBULA_SYNC";
+  } else if (filter === "ERRORS") {
+    where.OR = [
+      { eventType: "ACTION_FAILED" },
+      { newStatus: "ERROR" },
+      { failureCode: { not: null } },
+    ];
+  }
+
+  const [events, total] = await Promise.all([
+    prisma.vmStatusEvent.findMany({
+      where,
+      orderBy: { createdAt: "desc" },
+      take: limit,
+      skip: offset,
+    }),
+    prisma.vmStatusEvent.count({ where }),
+  ]);
+
+  return res.json({
+    events,
+    total,
+    hasMore: offset + events.length < total,
+  });
+});
+
+const adminEmergencyActionSchema = z.object({
+  action: z.enum(["STOP", "FORCE_STOP", "TERMINATE"]),
+});
+
+router.post("/admin/vms/:id/actions", requireAdmin, async (req, res) => {
+  const parsed = adminEmergencyActionSchema.safeParse(req.body);
+  if (!parsed.success) {
+    return res.status(400).json({ error: parsed.error.issues[0].message });
+  }
+
+  const vm = await prisma.virtualMachine.findUnique({
+    where: { id: req.params.id },
+    include: { user: { select: { id: true, username: true } } },
+  });
+
+  if (!vm) {
+    return res.status(404).json({ error: "Virtual machine not found." });
+  }
+
+  if (vm.status === "TERMINATED") {
+    return res
+      .status(400)
+      .json({ error: "Terminated virtual machines cannot be modified." });
+  }
+
+  const existingOp = await prisma.vmLifecycleOperation.findFirst({
+    where: {
+      virtualMachineId: vm.id,
+      status: { in: ["PENDING", "SUBMITTING", "IN_PROGRESS"] },
+    },
+  });
+
+  if (existingOp) {
+    return res.status(409).json({
+      error: `Another lifecycle operation (${existingOp.action}) is already in progress for this VM.`,
+    });
+  }
+
+  const { action } = parsed.data;
+  if (["STOP", "FORCE_STOP"].includes(action) && vm.status !== "ACTIVE") {
+    return res.status(400).json({
+      error: `Cannot perform ${action} while VM is ${vm.status}.`,
+    });
+  }
+
+  const operation = await prisma.vmLifecycleOperation.create({
+    data: {
+      userId: vm.userId,
+      virtualMachineId: vm.id,
+      opennebulaVmId: vm.opennebulaVmId,
+      action,
+      status: "PENDING",
+    },
+  });
+
+  await recordVmStatusEvent({
+    virtualMachineId: vm.id,
+    opennebulaVmId: vm.opennebulaVmId,
+    eventType: "ACTION_REQUESTED",
+    source: "PORTAL",
+    action,
+    previousStatus: vm.status,
+    newStatus: vm.status,
+    lcmState: vm.lcmState,
+    ipAddress: vm.ipAddress,
+    message: `Administrator @${req.currentUser.username} initiated ${action.replace("_", " ").toLowerCase()} on "${vm.name}".`,
+  });
+
+  await recordAudit({
+    actorUserId: req.currentUser.id,
+    targetType: "VirtualMachine",
+    targetId: String(vm.opennebulaVmId),
+    action: `ADMIN_VM_${action}_REQUESTED`,
+    metadata: {
+      operationId: operation.id,
+      vmName: vm.name,
+      ownerUsername: vm.user?.username,
+    },
+  });
+
+  return res.status(202).json({ operation });
 });
 
 export default router;

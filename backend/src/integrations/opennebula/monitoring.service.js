@@ -68,42 +68,60 @@ export function parseMonitoringBlock(mon, allocatedMemMb = 0) {
 }
 
 /**
- * Fetches full monitoring blocks for all ACTIVE (state=3) VMs in a single XML-RPC call.
- * Uses one.vmpool.infoextended so <MONITORING> is included.
+ * Fetches full monitoring blocks for ACTIVE VMs via one.vm.info in batches of 10.
+ * OpenNebula 7.4 pool queries omit <MONITORING>, whereas one.vm.info includes it.
  */
-export async function fetchActiveVmMetricsFromPool() {
-  // filter=-2 (all VMs), start=-1, end=-1, state=3 (ACTIVE only)
-  const poolXml = await callOne(
-    "one.vmpool.infoextended",
-    [-2, -1, -1, 3],
-    env.oneServerUser,
-  );
-  const parsed = parseOneXml(poolXml);
-  const vms = parsed?.VM_POOL?.VM || [];
-
+export async function fetchActiveVmMetrics(activeVms = []) {
   const result = new Map();
-  for (const vm of vms) {
-    if (!vm) continue;
-    const vmId = toNumber(vm.ID, NaN);
-    const state = toNumber(vm.STATE, -1);
-    const lcmState = toNumber(vm.LCM_STATE, -1);
-    if (Number.isNaN(vmId) || state !== 3 || lcmState !== 3) continue;
+  if (!Array.isArray(activeVms) || activeVms.length === 0) return result;
 
-    const monList = Array.isArray(vm.MONITORING)
-      ? vm.MONITORING
-      : vm.MONITORING
-        ? [vm.MONITORING]
-        : [];
-    const latestMon = monList[monList.length - 1];
-    if (!latestMon) continue;
+  const BATCH_SIZE = 10;
+  for (let i = 0; i < activeVms.length; i += BATCH_SIZE) {
+    const batch = activeVms.slice(i, i + BATCH_SIZE);
+    const settled = await Promise.allSettled(
+      batch.map((vm) =>
+        callOne("one.vm.info", [Number(vm.opennebulaVmId)], env.oneServerUser),
+      ),
+    );
 
-    const tpl = Array.isArray(vm.TEMPLATE) ? vm.TEMPLATE[0] : vm.TEMPLATE;
-    const allocatedMemMb = toNumber(tpl?.MEMORY, 0);
-    const sample = parseMonitoringBlock(latestMon, allocatedMemMb);
-    if (sample) {
-      result.set(vmId, sample);
+    for (let j = 0; j < settled.length; j += 1) {
+      const outcome = settled[j];
+      const targetVm = batch[j];
+      if (outcome.status !== "fulfilled") {
+        console.warn(
+          `Failed to poll one.vm.info for VM #${targetVm.opennebulaVmId}:`,
+          outcome.reason?.message || outcome.reason,
+        );
+        continue;
+      }
+
+      const parsed = parseOneXml(outcome.value);
+      const vm = parsed?.VM;
+      if (!vm) continue;
+
+      const vmId = toNumber(vm.ID, NaN);
+      const state = toNumber(vm.STATE, -1);
+      const lcmState = toNumber(vm.LCM_STATE, -1);
+      if (Number.isNaN(vmId) || state !== 3 || lcmState !== 3) continue;
+
+      const monList = Array.isArray(vm.MONITORING)
+        ? vm.MONITORING
+        : vm.MONITORING
+          ? [vm.MONITORING]
+          : [];
+      const latestMon = monList[monList.length - 1];
+      if (!latestMon) continue;
+
+      const tpl = Array.isArray(vm.TEMPLATE) ? vm.TEMPLATE[0] : vm.TEMPLATE;
+      const allocatedMemMb =
+        Number(targetVm.memoryMb || 0) || toNumber(tpl?.MEMORY, 0);
+      const sample = parseMonitoringBlock(latestMon, allocatedMemMb);
+      if (sample) {
+        result.set(vmId, sample);
+      }
     }
   }
+
   return result;
 }
 
@@ -146,4 +164,53 @@ export async function fetchVmMonitoringBackfill(
     if (sample) samples.push(sample);
   }
   return samples;
+}
+
+export const RANGE_TO_MS = {
+  "15m": 15 * 60 * 1000,
+  "1h": 60 * 60 * 1000,
+  "6h": 6 * 60 * 60 * 1000,
+  "24h": 24 * 60 * 60 * 1000,
+  "7d": 7 * 24 * 60 * 60 * 1000,
+  all: null,
+};
+
+export function downsampleArray(items, maxPoints = 240) {
+  if (items.length <= maxPoints) return items;
+  const step = (items.length - 1) / (maxPoints - 1);
+  const out = [];
+  for (let i = 0; i < maxPoints; i += 1) {
+    out.push(items[Math.round(i * step)]);
+  }
+  return out;
+}
+
+export function serializeMetricSample(s, vcpu) {
+  const memAlloc = s.memoryAllocatedMb || 1;
+  const memoryUsedPct = Number(
+    Math.min(100, (s.memoryUsedMb / memAlloc) * 100).toFixed(1),
+  );
+  const cpuNormalizedPct = Number(
+    Math.min(100, s.cpuPercent / Math.max(1, vcpu || 1)).toFixed(1),
+  );
+
+  return {
+    sampledAt: s.sampledAt.toISOString(),
+    cpuPercent: s.cpuPercent,
+    cpuNormalizedPct,
+    memoryUsedMb: s.memoryUsedMb,
+    memoryAllocatedMb: s.memoryAllocatedMb,
+    memoryUsedPct,
+    netRxBytes: Number(s.netRxBytes),
+    netTxBytes: Number(s.netTxBytes),
+    netRxKbps: Number((s.netRxBps / 1024).toFixed(2)),
+    netTxKbps: Number((s.netTxBps / 1024).toFixed(2)),
+    diskRdBytes: Number(s.diskRdBytes),
+    diskWrBytes: Number(s.diskWrBytes),
+    diskRdKbps: Number((s.diskRdBps / 1024).toFixed(2)),
+    diskWrKbps: Number((s.diskWrBps / 1024).toFixed(2)),
+    diskRdIops: s.diskRdIops,
+    diskWrIops: s.diskWrIops,
+    rootDiskUsedMb: s.rootDiskUsedMb,
+  };
 }

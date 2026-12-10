@@ -6,9 +6,10 @@ import {
   performVmAction,
   listAllVmsFromPool,
 } from "../integrations/opennebula/provisioning.service.js";
-import { fetchActiveVmMetricsFromPool } from "../integrations/opennebula/monitoring.service.js";
+import { fetchActiveVmMetrics } from "../integrations/opennebula/monitoring.service.js";
 import { recordAudit } from "../services/audit.service.js";
 import { recordVmStatusEvent } from "../services/vm-status-event.service.js";
+import { getInfrastructureCapacity } from "../integrations/opennebula/inventory.service.js";
 
 const PROVISION_TIMEOUT_MS = 5 * 60 * 1000;
 const LIFECYCLE_TIMEOUT_MS = 3 * 60 * 1000;
@@ -668,7 +669,7 @@ async function sampleActiveVmMetrics() {
   });
   if (activeVms.length === 0) return;
 
-  const metricsMap = await fetchActiveVmMetricsFromPool();
+  const metricsMap = await fetchActiveVmMetrics(activeVms);
   const rows = [];
 
   for (const vm of activeVms) {
@@ -702,6 +703,30 @@ async function sampleActiveVmMetrics() {
       skipDuplicates: true,
     });
   }
+}
+
+async function sampleHostMetrics() {
+  const infra = await getInfrastructureCapacity();
+  if (!infra.hosts || infra.hosts.length === 0) return;
+
+  const rows = infra.hosts.map((h) => ({
+    opennebulaHostId: h.id,
+    hostName: h.name,
+    stateCode: h.stateCode,
+    runningVms: h.runningVms,
+    totalMemoryMb: h.totalMemoryMb,
+    allocatedMemoryMb: h.allocatedMemoryMb,
+    usedMemoryMb: h.usedMemoryMb,
+    totalCpuUnits: h.totalCpuUnits,
+    allocatedCpuUnits: h.allocatedCpuUnits,
+    usedCpuUnits: h.usedCpuUnits,
+    sampledAt: h.sampledAt,
+  }));
+
+  await prisma.hostMetricSample.createMany({
+    data: rows,
+    skipDuplicates: true,
+  });
 }
 
 export function startProvisioningWorker(intervalMs = 3000) {
@@ -764,10 +789,21 @@ export function startProvisioningWorker(intervalMs = 3000) {
 
       if (Date.now() - lastMetricsSampleAt >= METRICS_SAMPLE_INTERVAL_MS) {
         lastMetricsSampleAt = Date.now();
-        try {
-          await sampleActiveVmMetrics();
-        } catch (metricsErr) {
-          console.error("VM metrics sampling error:", metricsErr.message);
+        const [vmRes, hostRes] = await Promise.allSettled([
+          sampleActiveVmMetrics(),
+          sampleHostMetrics(),
+        ]);
+        if (vmRes.status === "rejected") {
+          console.error(
+            "VM metrics sampling error:",
+            vmRes.reason?.message || vmRes.reason,
+          );
+        }
+        if (hostRes.status === "rejected") {
+          console.error(
+            "Host metrics sampling error:",
+            hostRes.reason?.message || hostRes.reason,
+          );
         }
       }
     } catch (err) {

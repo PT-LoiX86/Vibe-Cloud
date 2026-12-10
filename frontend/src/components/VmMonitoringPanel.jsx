@@ -82,7 +82,7 @@ function ChartCard({ title, subtitle, rightSlot = null, children, empty }) {
   );
 }
 
-export function VmMonitoringPanel({ vm }) {
+export function VmMonitoringPanel({ vm, apiBasePath = "/api/vms" }) {
   const [range, setRange] = useState("1h");
   const [diskMode, setDiskMode] = useState("throughput"); // 'throughput' | 'iops'
   const [data, setData] = useState(null);
@@ -93,7 +93,7 @@ export function VmMonitoringPanel({ vm }) {
     (silent = false) => {
       if (!silent) setLoading(true);
       apiFetch(
-        `/api/vms/${vm.id}/monitoring?range=${encodeURIComponent(range)}`,
+        `${apiBasePath}/${vm.id}/monitoring?range=${encodeURIComponent(range)}`,
       )
         .then((res) => {
           setData(res);
@@ -104,7 +104,7 @@ export function VmMonitoringPanel({ vm }) {
           if (!silent) setLoading(false);
         });
     },
-    [vm.id, range],
+    [apiBasePath, vm.id, range],
   );
 
   useEffect(() => {

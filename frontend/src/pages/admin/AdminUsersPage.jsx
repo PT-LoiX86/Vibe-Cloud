@@ -3,7 +3,7 @@ import { UserCheck, UserX, Ban, SlidersHorizontal } from "lucide-react";
 import { apiFetch } from "../../api/client.js";
 import { StatusBadge } from "../../components/StatusBadge.jsx";
 
-export function AdminUsersPage() {
+export function AdminUsersPage({ onViewUserVms }) {
   const [users, setUsers] = useState([]);
   const [filter, setFilter] = useState("PENDING_ADMIN_ACTIVATION");
   const [message, setMessage] = useState("");
@@ -171,6 +171,16 @@ export function AdminUsersPage() {
                       >
                         <SlidersHorizontal className="w-3.5 h-3.5" />
                         Quota
+                      </button>
+                    )}
+
+                    {u.role !== "ADMIN" && onViewUserVms && (
+                      <button
+                        type="button"
+                        onClick={() => onViewUserVms(u.id)}
+                        className="px-2.5 py-1.5 rounded-lg border border-indigo-200 bg-indigo-50/70 text-indigo-700 hover:bg-indigo-100 text-xs font-semibold inline-flex items-center gap-1"
+                      >
+                        VMs ({u._count?.virtualMachines ?? 0})
                       </button>
                     )}
 
