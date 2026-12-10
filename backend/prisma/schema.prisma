@@ -30,8 +30,46 @@ enum OperationStatus {
   PENDING
   SUBMITTING
   PROVISIONING
+  IN_PROGRESS
   READY
+  COMPLETED
   FAILED
+}
+
+enum VmRuntimeStatus {
+  ACTIVE
+  UNDEPLOYED
+  POWEROFF
+  SUSPENDED
+  TERMINATED
+  ERROR
+}
+
+enum VmLifecycleAction {
+  START
+  STOP
+  FORCE_STOP
+  REBOOT
+  FORCE_REBOOT
+  TERMINATE
+}
+
+enum VmStatusEventType {
+  PROVISIONED
+  ACTION_REQUESTED
+  ACTION_COMPLETED
+  ACTION_FAILED
+  EXTERNAL_STATE_CHANGE
+  TERMINATED
+}
+
+model UserSession {
+  sid    String   @id @db.VarChar
+  sess   Json     @db.Json
+  expire DateTime @db.Timestamp(6)
+
+  @@index([expire], map: "IDX_session_expire")
+  @@map("user_sessions")
 }
 
 model User {
@@ -44,15 +82,20 @@ model User {
   emailVerifiedAt    DateTime?     @map("email_verified_at")
   opennebulaUserId   Int?          @unique @map("opennebula_user_id")
   opennebulaUsername String?       @unique @map("opennebula_username")
+  quotaMaxVms        Int           @default(2) @map("quota_max_vms")
+  quotaMaxMemoryMb   Int           @default(3072) @map("quota_max_memory_mb")
+  quotaMaxCpu        Float         @default(2.0) @map("quota_max_cpu")
+  quotaMaxDiskGb     Int           @default(20) @map("quota_max_disk_gb")
   rejectionReason    String?       @map("rejection_reason")
   createdAt          DateTime      @default(now()) @map("created_at")
   updatedAt          DateTime      @updatedAt @map("updated_at")
   activatedAt        DateTime?     @map("activated_at")
 
-  verificationCodes  EmailVerificationCode[]
-  operations         ProvisioningOperation[]
-  virtualMachines    VirtualMachine[]
-  auditEvents        AuditEvent[]
+  verificationCodes   EmailVerificationCode[]
+  operations          ProvisioningOperation[]
+  lifecycleOperations VmLifecycleOperation[]
+  virtualMachines     VirtualMachine[]
+  auditEvents         AuditEvent[]
 
   @@map("users")
 }
@@ -169,6 +212,11 @@ model ProvisioningOperation {
   memoryMb             Int              @map("memory_mb")
   rootDiskGb           Int              @map("root_disk_gb")
   sshPublicKey         String           @map("ssh_public_key")
+  portalPublicKey      String?          @map("portal_public_key")
+  encryptedPrivateKey  String?          @map("encrypted_private_key")
+  keyIv                String?          @map("key_iv")
+  keyAuthTag           String?          @map("key_auth_tag")
+  keyFingerprint       String?          @map("key_fingerprint")
   opennebulaTemplateId Int              @map("opennebula_template_id")
   opennebulaVmId       Int?             @map("opennebula_vm_id")
   status               OperationStatus  @default(PENDING)
@@ -188,26 +236,59 @@ model ProvisioningOperation {
 }
 
 model VirtualMachine {
-  id                String    @id @default(uuid())
-  userId            String    @map("user_id")
-  opennebulaVmId    Int       @unique @map("opennebula_vm_id")
-  name              String
-  operatingSystemId String    @map("operating_system_id")
-  vmOfferingId      String?   @map("vm_offering_id")
-  vcpu              Int
-  memoryMb          Int       @map("memory_mb")
-  rootDiskGb        Int       @map("root_disk_gb")
-  ipAddress         String?   @map("ip_address")
-  lastSyncedAt      DateTime? @map("last_synced_at")
-  createdAt         DateTime  @default(now()) @map("created_at")
-  updatedAt         DateTime  @updatedAt @map("updated_at")
+  id                  String          @id @default(uuid())
+  userId              String          @map("user_id")
+  opennebulaVmId      Int             @unique @map("opennebula_vm_id")
+  name                String
+  operatingSystemId   String          @map("operating_system_id")
+  vmOfferingId        String?         @map("vm_offering_id")
+  vcpu                Int
+  cpuCapacity         Float           @default(0.5) @map("cpu_capacity")
+  memoryMb            Int             @map("memory_mb")
+  rootDiskGb          Int             @map("root_disk_gb")
+  ipAddress           String?         @map("ip_address")
+  status              VmRuntimeStatus @default(ACTIVE)
+  lcmState            String?         @map("lcm_state")
+  portalPublicKey     String?         @map("portal_public_key")
+  encryptedPrivateKey String?         @map("encrypted_private_key")
+  keyIv               String?         @map("key_iv")
+  keyAuthTag          String?         @map("key_auth_tag")
+  keyFingerprint      String?         @map("key_fingerprint")
+  terminatedAt        DateTime?       @map("terminated_at")
+  lastSyncedAt        DateTime?       @map("last_synced_at")
+  createdAt           DateTime        @default(now()) @map("created_at")
+  updatedAt           DateTime        @updatedAt @map("updated_at")
 
-  user            User            @relation(fields: [userId], references: [id], onDelete: Cascade)
-  operatingSystem OperatingSystem @relation(fields: [operatingSystemId], references: [id])
-  vmOffering      VmOffering?     @relation(fields: [vmOfferingId], references: [id])
+  user                User                   @relation(fields: [userId], references: [id], onDelete: Cascade)
+  operatingSystem     OperatingSystem        @relation(fields: [operatingSystemId], references: [id])
+  vmOffering          VmOffering?            @relation(fields: [vmOfferingId], references: [id])
+  lifecycleOperations VmLifecycleOperation[]
+  metricSamples       VmMetricSample[]
+  statusEvents        VmStatusEvent[]
 
-  @@index([userId, createdAt])
+  @@index([userId, status, createdAt])
   @@map("virtual_machines")
+}
+
+model VmLifecycleOperation {
+  id               String            @id @default(uuid())
+  userId           String            @map("user_id")
+  virtualMachineId String            @map("virtual_machine_id")
+  opennebulaVmId   Int               @map("opennebula_vm_id")
+  action           VmLifecycleAction
+  status           OperationStatus   @default(PENDING)
+  failureCode      String?           @map("failure_code")
+  failureMessage   String?           @map("failure_message")
+  createdAt        DateTime          @default(now()) @map("created_at")
+  updatedAt        DateTime          @updatedAt @map("updated_at")
+  completedAt      DateTime?         @map("completed_at")
+
+  user           User           @relation(fields: [userId], references: [id], onDelete: Cascade)
+  virtualMachine VirtualMachine @relation(fields: [virtualMachineId], references: [id], onDelete: Cascade)
+
+  @@index([status, createdAt])
+  @@index([virtualMachineId, createdAt])
+  @@map("vm_lifecycle_operations")
 }
 
 model AuditEvent {
@@ -223,4 +304,74 @@ model AuditEvent {
 
   @@index([createdAt])
   @@map("audit_events")
+}
+
+model VmMetricSample {
+  id                String   @id @default(uuid())
+  virtualMachineId  String   @map("virtual_machine_id")
+  opennebulaVmId    Int      @map("opennebula_vm_id")
+  sampledAt         DateTime @map("sampled_at")
+  cpuPercent        Float    @map("cpu_percent")
+  memoryUsedMb      Float    @map("memory_used_mb")
+  memoryAllocatedMb Int      @map("memory_allocated_mb")
+  netRxBytes        BigInt   @map("net_rx_bytes")
+  netTxBytes        BigInt   @map("net_tx_bytes")
+  netRxBps          Float    @map("net_rx_bps")
+  netTxBps          Float    @map("net_tx_bps")
+  diskRdBytes       BigInt   @map("disk_rd_bytes")
+  diskWrBytes       BigInt   @map("disk_wr_bytes")
+  diskRdBps         Float    @map("disk_rd_bps")
+  diskWrBps         Float    @map("disk_wr_bps")
+  diskRdIops        Float    @map("disk_rd_iops")
+  diskWrIops        Float    @map("disk_wr_iops")
+  rootDiskUsedMb    Int?     @map("root_disk_used_mb")
+  createdAt         DateTime @default(now()) @map("created_at")
+
+  virtualMachine VirtualMachine @relation(fields: [virtualMachineId], references: [id], onDelete: Cascade)
+
+  @@unique([virtualMachineId, sampledAt])
+  @@index([virtualMachineId, sampledAt])
+  @@map("vm_metric_samples")
+}
+
+model VmStatusEvent {
+  id               String             @id @default(uuid())
+  virtualMachineId String             @map("virtual_machine_id")
+  opennebulaVmId   Int                @map("opennebula_vm_id")
+  eventType        VmStatusEventType  @map("event_type")
+  source           String             @default("PORTAL")
+  action           VmLifecycleAction?
+  previousStatus   VmRuntimeStatus?   @map("previous_status")
+  newStatus        VmRuntimeStatus    @map("new_status")
+  lcmState         String?            @map("lcm_state")
+  ipAddress        String?            @map("ip_address")
+  message          String?
+  failureCode      String?            @map("failure_code")
+  failureDetails   String?            @map("failure_details")
+  createdAt        DateTime           @default(now()) @map("created_at")
+
+  virtualMachine VirtualMachine @relation(fields: [virtualMachineId], references: [id], onDelete: Cascade)
+
+  @@index([virtualMachineId, createdAt])
+  @@map("vm_status_events")
+}
+
+model HostMetricSample {
+  id                String   @id @default(uuid())
+  opennebulaHostId  Int      @map("opennebula_host_id")
+  hostName          String   @map("host_name")
+  stateCode         Int      @map("state_code")
+  runningVms        Int      @map("running_vms")
+  totalMemoryMb     Int      @map("total_memory_mb")
+  allocatedMemoryMb Int      @map("allocated_memory_mb")
+  usedMemoryMb      Int      @map("used_memory_mb")
+  totalCpuUnits     Int      @map("total_cpu_units")
+  allocatedCpuUnits Int      @map("allocated_cpu_units")
+  usedCpuUnits      Int      @map("used_cpu_units")
+  sampledAt         DateTime @map("sampled_at")
+  createdAt         DateTime @default(now()) @map("created_at")
+
+  @@unique([opennebulaHostId, sampledAt])
+  @@index([opennebulaHostId, sampledAt])
+  @@map("host_metric_samples")
 }

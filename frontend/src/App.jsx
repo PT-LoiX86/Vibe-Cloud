@@ -12,10 +12,13 @@ import { ProfilePage } from "./pages/user/ProfilePage.jsx";
 import { AdminUsersPage } from "./pages/admin/AdminUsersPage.jsx";
 import { AdminResourcesPage } from "./pages/admin/AdminResourcesPage.jsx";
 import { AdminActivityPage } from "./pages/admin/AdminActivityPage.jsx";
+import { AdminVmsPage } from "./pages/admin/AdminVmsPage.jsx";
 
 function PortalShell() {
   const { user, loading } = useAuth();
   const [activeTab, setActiveTab] = useState("dashboard");
+  const [adminVmUserFilter, setAdminVmUserFilter] = useState("");
+  const [adminSelectedVmId, setAdminSelectedVmId] = useState(null);
 
   useEffect(() => {
     setActiveTab("dashboard");
@@ -50,19 +53,35 @@ function PortalShell() {
 
       {activeTab === "admin-users" &&
         (isAdmin ? (
-          <AdminUsersPage />
+          <AdminUsersPage
+            onViewUserVms={(userId) => {
+              setAdminSelectedVmId(null);
+              setAdminVmUserFilter(userId);
+              setActiveTab("admin-vms");
+            }}
+          />
         ) : (
           <DashboardPage onNavigate={setActiveTab} />
         ))}
       {activeTab === "admin-resources" &&
         (isAdmin ? (
-          <AdminResourcesPage />
+          <AdminResourcesPage
+            onInspectVm={(vmId, ownerId) => {
+              setAdminVmUserFilter(ownerId || "");
+              setAdminSelectedVmId(vmId);
+              setActiveTab("admin-vms");
+            }}
+          />
         ) : (
           <DashboardPage onNavigate={setActiveTab} />
         ))}
-      {activeTab === "admin-activity" &&
+      {activeTab === "admin-vms" &&
         (isAdmin ? (
-          <AdminActivityPage />
+          <AdminVmsPage
+            initialUserId={adminVmUserFilter}
+            initialVmId={adminSelectedVmId}
+            onClearInitialSelection={() => setAdminSelectedVmId(null)}
+          />
         ) : (
           <DashboardPage onNavigate={setActiveTab} />
         ))}

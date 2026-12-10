@@ -2,6 +2,22 @@ import { callOne } from "./xmlrpc-client.js";
 import { parseOneXml } from "./xml-parser.js";
 import { env } from "../../config/env.js";
 
+function extractScalar(val) {
+  if (val === null || val === undefined) return null;
+  if (Array.isArray(val)) return extractScalar(val[0]);
+  if (typeof val === "object") {
+    if ("#text" in val) return extractScalar(val["#text"]);
+    if ("_" in val) return extractScalar(val._);
+    return null;
+  }
+  return val;
+}
+
+function toNumber(val, fallback = 0) {
+  const num = Number(extractScalar(val));
+  return Number.isFinite(num) ? num : fallback;
+}
+
 function extractVmQuota(quotaBlock) {
   const vmEntry = Array.isArray(quotaBlock?.VM)
     ? quotaBlock.VM[0]
@@ -76,50 +92,107 @@ export async function getInfrastructureCapacity() {
   const datastoresRaw = parseOneXml(dsPoolXml)?.DATASTORE_POOL?.DATASTORE || [];
 
   const hosts = hostsRaw.map((h) => {
-    const share = h.HOST_SHARE || {};
-    const totalMemKb = Number(share.TOTAL_MEM || 0);
-    const usedMemKb = Number(share.MEM_USAGE || 0);
-    const freeMemKb = Number(share.FREE_MEM || 0);
-    const totalCpu = Number(share.TOTAL_CPU || 0);
-    const allocatedCpu = Number(share.CPU_USAGE || 0);
+    const share =
+      (Array.isArray(h.HOST_SHARE) ? h.HOST_SHARE[0] : h.HOST_SHARE) || {};
+    const monArr = Array.isArray(h.MONITORING)
+      ? h.MONITORING
+      : h.MONITORING
+        ? [h.MONITORING]
+        : [];
+    const latestMon = monArr[monArr.length - 1] || {};
+
+    const totalMemKb = toNumber(share.TOTAL_MEM, 0);
+    const allocMemKb = toNumber(share.MEM_USAGE, 0);
+    const usedMemKb = toNumber(share.USED_MEM, 0);
+    const freeMemKb = toNumber(share.FREE_MEM, 0);
+
+    const totalCpu = Math.round(toNumber(share.TOTAL_CPU, 0));
+    const allocatedCpu = Math.round(toNumber(share.CPU_USAGE, 0));
+    const usedCpu = Math.round(toNumber(share.USED_CPU, 0));
+
+    const stateCode = toNumber(h.STATE, 0);
+    const stateLabel =
+      stateCode === 2
+        ? "MONITORED"
+        : stateCode === 3
+          ? "ERROR"
+          : stateCode === 4
+            ? "DISABLED"
+            : `STATE_${stateCode}`;
+
+    const rawPollTs =
+      toNumber(latestMon.TIMESTAMP, 0) || toNumber(h.LAST_MON_TIME, 0);
+    const sampledAt =
+      rawPollTs > 0
+        ? new Date(rawPollTs * 1000)
+        : new Date(Math.floor(Date.now() / 30_000) * 30_000);
 
     return {
-      id: Number(h.ID),
-      name: h.NAME,
-      stateCode: Number(h.STATE),
-      stateLabel: Number(h.STATE) === 2 ? "MONITORED" : `STATE_${h.STATE}`,
-      runningVms: Number(share.RUNNING_VMS || 0),
+      id: toNumber(h.ID, 0),
+      name: String(extractScalar(h.NAME) || `host-${h.ID}`),
+      stateCode,
+      stateLabel,
+      runningVms: toNumber(share.RUNNING_VMS, 0),
       totalMemoryMb: Math.round(totalMemKb / 1024),
-      allocatedMemoryMb: Math.round(usedMemKb / 1024),
+      allocatedMemoryMb: Math.round(allocMemKb / 1024),
+      usedMemoryMb: Math.round(usedMemKb / 1024),
       freeMemoryMb: Math.round(freeMemKb / 1024),
       totalCpuUnits: totalCpu,
       allocatedCpuUnits: allocatedCpu,
+      usedCpuUnits: usedCpu,
+      sampledAt,
     };
   });
 
-  const datastores = datastoresRaw.map((ds) => ({
-    id: Number(ds.ID),
-    name: ds.NAME,
-    type: ds.TYPE === 0 ? "IMAGE" : ds.TYPE === 1 ? "SYSTEM" : "FILE",
-    stateLabel: Number(ds.STATE) === 0 ? "READY" : `STATE_${ds.STATE}`,
-    totalMb: Number(ds.TOTAL_MB || 0),
-    usedMb: Number(ds.USED_MB || 0),
-    freeMb: Number(ds.FREE_MB || 0),
-  }));
+  const datastores = datastoresRaw.map((ds) => {
+    const dsType = toNumber(ds.TYPE, 0);
+    const dsState = toNumber(ds.STATE, 0);
+    return {
+      id: toNumber(ds.ID, 0),
+      name: String(extractScalar(ds.NAME) || `ds-${ds.ID}`),
+      type: dsType === 0 ? "IMAGE" : dsType === 1 ? "SYSTEM" : "FILE",
+      stateLabel: dsState === 0 ? "READY" : `STATE_${dsState}`,
+      totalMb: toNumber(ds.TOTAL_MB, 0),
+      usedMb: toNumber(ds.USED_MB, 0),
+      freeMb: toNumber(ds.FREE_MB, 0),
+    };
+  });
 
-  const availableMemoryMb = hosts
-    .filter((h) => h.stateCode === 2)
-    .reduce(
-      (acc, h) => acc + Math.max(0, h.totalMemoryMb - h.allocatedMemoryMb),
-      0,
-    );
+  const monitoredHosts = hosts.filter((h) => h.stateCode === 2);
 
-  const availableCpuUnits = hosts
-    .filter((h) => h.stateCode === 2)
-    .reduce(
-      (acc, h) => acc + Math.max(0, h.totalCpuUnits - h.allocatedCpuUnits),
-      0,
-    );
+  const totalMemoryMb = monitoredHosts.reduce(
+    (acc, h) => acc + h.totalMemoryMb,
+    0,
+  );
+  const allocatedMemoryMb = monitoredHosts.reduce(
+    (acc, h) => acc + h.allocatedMemoryMb,
+    0,
+  );
+  const usedMemoryMb = monitoredHosts.reduce(
+    (acc, h) => acc + h.usedMemoryMb,
+    0,
+  );
+  const availableMemoryMb = monitoredHosts.reduce(
+    (acc, h) => acc + Math.max(0, h.totalMemoryMb - h.allocatedMemoryMb),
+    0,
+  );
+
+  const totalCpuUnits = monitoredHosts.reduce(
+    (acc, h) => acc + h.totalCpuUnits,
+    0,
+  );
+  const allocatedCpuUnits = monitoredHosts.reduce(
+    (acc, h) => acc + h.allocatedCpuUnits,
+    0,
+  );
+  const usedCpuUnits = monitoredHosts.reduce(
+    (acc, h) => acc + h.usedCpuUnits,
+    0,
+  );
+  const availableCpuUnits = monitoredHosts.reduce(
+    (acc, h) => acc + Math.max(0, h.totalCpuUnits - h.allocatedCpuUnits),
+    0,
+  );
 
   const systemDs = datastores.find((d) => d.type === "SYSTEM") || datastores[0];
   const availableDiskMb = systemDs ? systemDs.freeMb : 0;
@@ -128,7 +201,13 @@ export async function getInfrastructureCapacity() {
     hosts,
     datastores,
     summary: {
+      totalMemoryMb,
+      allocatedMemoryMb,
+      usedMemoryMb,
       availableMemoryMb,
+      totalCpuUnits,
+      allocatedCpuUnits,
+      usedCpuUnits,
       availableCpuUnits,
       availableDiskMb,
     },
