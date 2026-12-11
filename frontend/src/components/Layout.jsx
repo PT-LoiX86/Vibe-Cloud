@@ -26,7 +26,7 @@ export function Layout({ activeTab, onNavigate, children }) {
   ];
 
   const adminItems = [
-    { id: "admin-users", label: "User Approvals", icon: UserCheck },
+    { id: "admin-users", label: "Manage Users", icon: UserCheck },
     { id: "admin-resources", label: "System Monitoring", icon: HardDrive },
     { id: "admin-vms", label: "User VMs & Metrics", icon: Server },
     { id: "admin-activity", label: "All Deployments", icon: Activity },

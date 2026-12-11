@@ -68,11 +68,9 @@ router.get("/resources/me", requireActiveUser, async (req, res) => {
       },
     });
   } catch (err) {
-    return res
-      .status(502)
-      .json({
-        error: `Unable to fetch OpenNebula resource limits: ${err.message}`,
-      });
+    return res.status(502).json({
+      error: `Unable to fetch OpenNebula resource limits: ${err.message}`,
+    });
   }
 });
 

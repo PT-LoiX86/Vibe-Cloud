@@ -1,7 +1,7 @@
 import crypto from "node:crypto";
 import { WebSocketServer } from "ws";
 import { prisma } from "./prisma.js";
-import { env } from "./env.js";
+import { isAllowedOrigin } from "./env.js";
 import { sessionMiddleware } from "./session.js";
 import { recordAudit } from "../services/audit.service.js";
 import { attachSshBridge } from "../services/ssh-bridge.service.js";
@@ -12,19 +12,6 @@ const HEARTBEAT_INTERVAL_MS = 30 * 1000;
 
 export function hashConsoleTicket(rawTicket) {
   return crypto.createHash("sha256").update(rawTicket).digest("hex");
-}
-
-function isAllowedOrigin(req) {
-  const origin = req.headers.origin;
-  if (!origin) return false;
-  if (origin === env.frontendOrigin) return true;
-  if (
-    !env.isProd &&
-    /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(origin)
-  ) {
-    return true;
-  }
-  return false;
 }
 
 function runSessionMiddleware(req) {
@@ -64,7 +51,7 @@ export function attachConsoleGateway(httpServer) {
         return;
       }
 
-      if (!isAllowedOrigin(req)) {
+      if (!isAllowedOrigin(req.headers.origin)) {
         return rejectUpgrade(socket, 403, "Forbidden Origin");
       }
 
