@@ -1,10 +1,28 @@
 import "dotenv/config";
 
 const nodeEnv = process.env.NODE_ENV || "development";
-const appOrigin = (process.env.APP_ORIGIN || "http://localhost:5173").replace(
-  /\/+$/,
-  "",
-);
+const rawOrigins = (process.env.APP_ORIGIN || "http://localhost:5173")
+  .split(",")
+  .map((o) => o.trim().replace(/\/+$/, ""))
+  .filter(Boolean);
+
+const appOrigin = rawOrigins[0] || "http://localhost:5173";
+
+const TAILSCALE_ORIGIN_RE =
+  /^https?:\/\/([a-z0-9-]+(?:\.[a-z0-9-]+)*\.ts\.net|100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3}|\[fd7a:115c:a1e0:[0-9a-f:]+\])(:\d+)?$/i;
+
+export function isAllowedOrigin(origin) {
+  if (!origin) return false;
+  if (rawOrigins.includes(origin)) return true;
+  if (TAILSCALE_ORIGIN_RE.test(origin)) return true;
+  if (
+    nodeEnv !== "production" &&
+    /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(origin)
+  ) {
+    return true;
+  }
+  return false;
+}
 
 export const env = {
   nodeEnv,
@@ -12,6 +30,10 @@ export const env = {
   port: Number(process.env.PORT || 3000),
   appOrigin,
   frontendOrigin: appOrigin,
+  cookieSecure:
+    process.env.COOKIE_SECURE !== undefined
+      ? String(process.env.COOKIE_SECURE) === "true"
+      : appOrigin.startsWith("https://"),
   databaseUrl: process.env.DATABASE_URL,
   sessionSecret: process.env.SESSION_SECRET || "dev-change-me-session-secret",
   vmKeyEncryptionSecret:

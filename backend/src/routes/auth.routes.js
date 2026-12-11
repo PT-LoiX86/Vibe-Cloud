@@ -377,7 +377,7 @@ router.post("/logout", requireAuth, (req, res) => {
     res.clearCookie(SESSION_COOKIE_NAME, {
       httpOnly: true,
       sameSite: "lax",
-      secure: env.isProd,
+      secure: env.cookieSecure,
       path: "/",
     });
     res.json({ message: "Signed out." });
