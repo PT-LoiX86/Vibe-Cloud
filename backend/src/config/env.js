@@ -57,4 +57,9 @@ export const env = {
   emailCodeTtlMinutes: Number(process.env.EMAIL_CODE_TTL_MINUTES || 10),
   emailCodeResendSeconds: Number(process.env.EMAIL_CODE_RESEND_SECONDS || 60),
   emailCodeMaxAttempts: Number(process.env.EMAIL_CODE_MAX_ATTEMPTS || 5),
+  quotaUserCpuRatio: Number(process.env.QUOTA_USER_CPU_RATIO || 0.5),
+  quotaUserMemoryRatio: Number(process.env.QUOTA_USER_MEMORY_RATIO || 0.5),
+  quotaUserDiskRatio: Number(process.env.QUOTA_USER_DISK_RATIO || 0.3),
+  quotaMinVmMemoryMb: Number(process.env.QUOTA_MIN_VM_MEMORY_MB || 512),
+  quotaMinVmCpu: Number(process.env.QUOTA_MIN_VM_CPU || 0.5),
 };

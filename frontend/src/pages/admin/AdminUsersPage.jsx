@@ -85,6 +85,18 @@ export function AdminUsersPage({ onViewUserVms }) {
     }
   };
 
+  const [quotaPolicy, setQuotaPolicy] = useState(null);
+
+  useEffect(() => {
+    apiFetch("/api/admin/quota-limits")
+      .then(setQuotaPolicy)
+      .catch(() => {});
+  }, []);
+
+  const maxLimits = quotaPolicy?.limits;
+  const pct = (ratio) =>
+    typeof ratio === "number" ? `${Math.round(ratio * 100)}%` : "—";
+
   return (
     <div className="space-y-6">
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
@@ -254,78 +266,111 @@ export function AdminUsersPage({ onViewUserVms }) {
               </p>
             </div>
 
-            <div className="grid grid-cols-2 gap-3 text-sm">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+              {/* Max VMs */}
               <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1">
+                <label className="block text-sm font-medium text-slate-700 mb-1">
                   Max VMs
                 </label>
                 <input
                   type="number"
                   min={1}
-                  max={20}
+                  max={maxLimits?.maxVms}
+                  step={1}
                   required
                   value={quotaForm.quotaMaxVms}
                   onChange={(e) =>
-                    setQuotaForm({ ...quotaForm, quotaMaxVms: e.target.value })
+                    setQuotaForm((prev) => ({
+                      ...prev,
+                      quotaMaxVms: e.target.value,
+                    }))
                   }
-                  className="w-full px-3 py-2 border border-slate-300 rounded-lg"
+                  className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:border-indigo-500 focus:outline-none focus:ring-1 focus:ring-indigo-500"
                 />
+                <p className="mt-1 text-xs text-slate-500">
+                  Max: {maxLimits?.maxVms ?? "—"} VMs
+                </p>
               </div>
+
+              {/* Max Memory (MB) */}
               <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1">
+                <label className="block text-sm font-medium text-slate-700 mb-1">
                   Max Memory (MB)
                 </label>
                 <input
                   type="number"
                   min={256}
-                  max={16384}
+                  max={maxLimits?.maxMemoryMb}
                   step={256}
                   required
                   value={quotaForm.quotaMaxMemoryMb}
                   onChange={(e) =>
-                    setQuotaForm({
-                      ...quotaForm,
+                    setQuotaForm((prev) => ({
+                      ...prev,
                       quotaMaxMemoryMb: e.target.value,
-                    })
+                    }))
                   }
-                  className="w-full px-3 py-2 border border-slate-300 rounded-lg"
+                  className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:border-indigo-500 focus:outline-none focus:ring-1 focus:ring-indigo-500"
                 />
+                <p className="mt-1 text-xs text-slate-500">
+                  Max: {maxLimits?.maxMemoryMb ?? "—"} MB (
+                  {pct(quotaPolicy?.ratios?.memory)} of{" "}
+                  {quotaPolicy?.host?.memoryMb ?? "—"} MB)
+                </p>
               </div>
+
+              {/* Max CPU Units */}
               <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1">
+                <label className="block text-sm font-medium text-slate-700 mb-1">
                   Max CPU Units
                 </label>
                 <input
                   type="number"
                   min={0.5}
-                  max={16}
+                  max={maxLimits?.maxCpu}
                   step={0.5}
                   required
                   value={quotaForm.quotaMaxCpu}
                   onChange={(e) =>
-                    setQuotaForm({ ...quotaForm, quotaMaxCpu: e.target.value })
+                    setQuotaForm((prev) => ({
+                      ...prev,
+                      quotaMaxCpu: e.target.value,
+                    }))
                   }
-                  className="w-full px-3 py-2 border border-slate-300 rounded-lg"
+                  className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:border-indigo-500 focus:outline-none focus:ring-1 focus:ring-indigo-500"
                 />
+                <p className="mt-1 text-xs text-slate-500">
+                  Max: {maxLimits?.maxCpu ?? "—"} CPU (
+                  {pct(quotaPolicy?.ratios?.cpu)} of{" "}
+                  {quotaPolicy?.host?.cpuCores ?? "—"} cores)
+                </p>
               </div>
+
+              {/* Max Storage (GB) */}
               <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1">
+                <label className="block text-sm font-medium text-slate-700 mb-1">
                   Max Storage (GB)
                 </label>
                 <input
                   type="number"
                   min={1}
-                  max={200}
+                  max={maxLimits?.maxDiskGb}
+                  step={1}
                   required
                   value={quotaForm.quotaMaxDiskGb}
                   onChange={(e) =>
-                    setQuotaForm({
-                      ...quotaForm,
+                    setQuotaForm((prev) => ({
+                      ...prev,
                       quotaMaxDiskGb: e.target.value,
-                    })
+                    }))
                   }
-                  className="w-full px-3 py-2 border border-slate-300 rounded-lg"
+                  className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:border-indigo-500 focus:outline-none focus:ring-1 focus:ring-indigo-500"
                 />
+                <p className="mt-1 text-xs text-slate-500">
+                  Max: {maxLimits?.maxDiskGb ?? "—"} GB (
+                  {pct(quotaPolicy?.ratios?.disk)} of{" "}
+                  {quotaPolicy?.host?.diskGb ?? "—"} GB)
+                </p>
               </div>
             </div>
 

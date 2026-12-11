@@ -146,10 +146,7 @@ export function attachConsoleGateway(httpServer) {
     });
 
     const finalizeSession = async (reason) => {
-      if (finalized || ws.readyState !== ws.OPEN) {
-        teardownBridge("closed_during_setup");
-        return;
-      }
+      if (finalized) return;
       finalized = true;
       if (heartbeatTimer) {
         clearInterval(heartbeatTimer);
@@ -213,6 +210,7 @@ export function attachConsoleGateway(httpServer) {
 
     if (finalized || ws.readyState !== ws.OPEN) {
       teardownBridge("closed_during_setup");
+      await finalizeSession("closed_during_setup");
       return;
     }
 
