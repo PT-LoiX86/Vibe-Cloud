@@ -1,21 +1,20 @@
 import express from "express";
 import cors from "cors";
 import helmet from "helmet";
-import session from "express-session";
-import connectPgSimple from "connect-pg-simple";
-import pg from "pg";
 import { env } from "./config/env.js";
 import { attachUser, verifyCsrf } from "./middleware/auth.middleware.js";
 import authRoutes from "./routes/auth.routes.js";
 import catalogRoutes from "./routes/catalog.routes.js";
 import vmsRoutes from "./routes/vms.routes.js";
 import adminRoutes from "./routes/admin.routes.js";
-
-const PgSession = connectPgSimple(session);
-const pgPool = new pg.Pool({ connectionString: env.databaseUrl });
+import { sessionMiddleware } from "./config/session.js";
 
 export function createApp() {
   const app = express();
+
+  if (env.isProd) {
+    app.set("trust proxy", 1);
+  }
 
   app.use(helmet());
   app.use(
@@ -26,24 +25,7 @@ export function createApp() {
   );
   app.use(express.json({ limit: "256kb" }));
 
-  app.use(
-    session({
-      store: new PgSession({
-        pool: pgPool,
-        tableName: "user_sessions",
-        createTableIfMissing: true,
-      }),
-      secret: env.sessionSecret,
-      resave: false,
-      saveUninitialized: false,
-      cookie: {
-        httpOnly: true,
-        sameSite: "lax",
-        secure: env.nodeEnv === "production",
-        maxAge: 24 * 60 * 60 * 1000,
-      },
-    }),
-  );
+  app.use(sessionMiddleware);
 
   app.use(attachUser);
   app.use("/api", verifyCsrf);

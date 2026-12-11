@@ -12,10 +12,30 @@ import {
   getInfrastructureCapacity,
 } from "../integrations/opennebula/inventory.service.js";
 import { recordAudit } from "../services/audit.service.js";
-import { fetchVmMonitoringBackfill } from "../integrations/opennebula/monitoring.service.js";
+import {
+  RANGE_TO_MS,
+  downsampleArray,
+  serializeMetricSample,
+  fetchVmMonitoringBackfill,
+} from "../integrations/opennebula/monitoring.service.js";
 import { recordVmStatusEvent } from "../services/vm-status-event.service.js";
+import crypto from "node:crypto";
+import { hashConsoleTicket } from "../config/console-gateway.js";
 
 const router = Router();
+
+function parseBoundedInt(raw, fallback, min, max) {
+  const num = Number(raw);
+  if (!Number.isFinite(num)) return fallback;
+  return Math.min(max, Math.max(min, Math.trunc(num)));
+}
+
+function sanitizeProvisioningOperation(op) {
+  if (!op) return op;
+  const { encryptedPrivateKey, keyIv, keyAuthTag, portalPublicKey, ...safe } =
+    op;
+  return safe;
+}
 
 // One-click Ed25519 key generator for user's local terminal download
 router.post("/vms/generate-ssh-key", requireActiveUser, (req, res) => {
@@ -107,7 +127,10 @@ router.post("/vms", requireActiveUser, async (req, res) => {
   });
 
   if (existingOp) {
-    return res.status(200).json({ operation: existingOp, deduplicated: true });
+    return res.status(200).json({
+      operation: sanitizeProvisioningOperation(existingOp),
+      deduplicated: true,
+    });
   }
 
   const os = await prisma.operatingSystem.findFirst({
@@ -310,32 +333,49 @@ router.post("/vms", requireActiveUser, async (req, res) => {
   const encryptedVault = encryptPrivateKey(managedKeypair.privateKeyPem);
   const keyFingerprint = computeSshKeyFingerprint(managedKeypair.publicKey);
 
-  const operation = await prisma.provisioningOperation.create({
-    data: {
-      userId: user.id,
-      idempotencyKey,
-      requestMode: mode,
-      requestedName: name,
-      operatingSystemId: os.id,
-      vmOfferingId: resolvedOfferingId,
-      vcpu,
-      cpuCapacity,
-      memoryMb,
-      rootDiskGb,
-      sshPublicKey,
-      portalPublicKey: managedKeypair.publicKey,
-      encryptedPrivateKey: encryptedVault.encryptedPrivateKey,
-      keyIv: encryptedVault.keyIv,
-      keyAuthTag: encryptedVault.keyAuthTag,
-      keyFingerprint,
-      opennebulaTemplateId,
-      status: "PENDING",
-    },
-    include: {
-      operatingSystem: true,
-      vmOffering: true,
-    },
-  });
+  let operation;
+  try {
+    operation = await prisma.provisioningOperation.create({
+      data: {
+        userId: user.id,
+        idempotencyKey,
+        requestMode: mode,
+        requestedName: name,
+        operatingSystemId: os.id,
+        vmOfferingId: resolvedOfferingId,
+        vcpu,
+        cpuCapacity,
+        memoryMb,
+        rootDiskGb,
+        sshPublicKey,
+        portalPublicKey: managedKeypair.publicKey,
+        encryptedPrivateKey: encryptedVault.encryptedPrivateKey,
+        keyIv: encryptedVault.keyIv,
+        keyAuthTag: encryptedVault.keyAuthTag,
+        keyFingerprint,
+        opennebulaTemplateId,
+        status: "PENDING",
+      },
+      include: {
+        operatingSystem: true,
+        vmOffering: true,
+      },
+    });
+  } catch (err) {
+    if (err.code === "P2002") {
+      const deduped = await prisma.provisioningOperation.findUnique({
+        where: { userId_idempotencyKey: { userId: user.id, idempotencyKey } },
+        include: { operatingSystem: true, vmOffering: true },
+      });
+      if (deduped) {
+        return res.status(200).json({
+          operation: sanitizeProvisioningOperation(deduped),
+          deduplicated: true,
+        });
+      }
+    }
+    throw err;
+  }
 
   await recordAudit({
     actorUserId: user.id,
@@ -345,7 +385,9 @@ router.post("/vms", requireActiveUser, async (req, res) => {
     metadata: { mode, name, vcpu, memoryMb, rootDiskGb },
   });
 
-  return res.status(202).json({ operation });
+  return res
+    .status(202)
+    .json({ operation: sanitizeProvisioningOperation(operation) });
 });
 
 router.get("/vms", requireActiveUser, async (req, res) => {
@@ -521,7 +563,9 @@ router.get("/provisioning-operations", requireActiveUser, async (req, res) => {
     },
   });
 
-  return res.json({ operations });
+  return res.json({
+    operations: operations.map(sanitizeProvisioningOperation),
+  });
 });
 
 router.get(
@@ -540,58 +584,9 @@ router.get(
         .status(404)
         .json({ error: "Provisioning operation not found." });
     }
-    return res.json({ operation });
+    return res.json({ operation: sanitizeProvisioningOperation(operation) });
   },
 );
-
-const RANGE_TO_MS = {
-  "15m": 15 * 60 * 1000,
-  "1h": 60 * 60 * 1000,
-  "6h": 6 * 60 * 60 * 1000,
-  "24h": 24 * 60 * 60 * 1000,
-  "7d": 7 * 24 * 60 * 60 * 1000,
-  all: null,
-};
-
-function downsampleArray(items, maxPoints = 240) {
-  if (items.length <= maxPoints) return items;
-  const step = (items.length - 1) / (maxPoints - 1);
-  const out = [];
-  for (let i = 0; i < maxPoints; i += 1) {
-    out.push(items[Math.round(i * step)]);
-  }
-  return out;
-}
-
-function serializeMetricSample(s, vcpu) {
-  const memAlloc = s.memoryAllocatedMb || 1;
-  const memoryUsedPct = Number(
-    Math.min(100, (s.memoryUsedMb / memAlloc) * 100).toFixed(1),
-  );
-  const cpuNormalizedPct = Number(
-    Math.min(100, s.cpuPercent / Math.max(1, vcpu || 1)).toFixed(1),
-  );
-
-  return {
-    sampledAt: s.sampledAt.toISOString(),
-    cpuPercent: s.cpuPercent,
-    cpuNormalizedPct,
-    memoryUsedMb: s.memoryUsedMb,
-    memoryAllocatedMb: s.memoryAllocatedMb,
-    memoryUsedPct,
-    netRxBytes: Number(s.netRxBytes),
-    netTxBytes: Number(s.netTxBytes),
-    netRxKbps: Number((s.netRxBps / 1024).toFixed(2)),
-    netTxKbps: Number((s.netTxBps / 1024).toFixed(2)),
-    diskRdBytes: Number(s.diskRdBytes),
-    diskWrBytes: Number(s.diskWrBytes),
-    diskRdKbps: Number((s.diskRdBps / 1024).toFixed(2)),
-    diskWrKbps: Number((s.diskWrBps / 1024).toFixed(2)),
-    diskRdIops: s.diskRdIops,
-    diskWrIops: s.diskWrIops,
-    rootDiskUsedMb: s.rootDiskUsedMb,
-  };
-}
 
 router.get("/vms/:id/monitoring", requireActiveUser, async (req, res) => {
   const user = req.currentUser;
@@ -621,11 +616,7 @@ router.get("/vms/:id/monitoring", requireActiveUser, async (req, res) => {
     ? rawRange
     : "1h";
 
-  // Best-effort backfill from OpenNebula's native rolling buffer if DB has no samples yet
-  const existingCount = await prisma.vmMetricSample.count({
-    where: { virtualMachineId: vm.id },
-  });
-
+  // Best-effort backfill from OpenNebula's native rolling buffer if DB is empty or stale
   const latestExisting = await prisma.vmMetricSample.findFirst({
     where: { virtualMachineId: vm.id },
     orderBy: { sampledAt: "desc" },
@@ -727,8 +718,8 @@ router.get("/vms/:id/status-history", requireActiveUser, async (req, res) => {
     return res.status(404).json({ error: "Virtual machine not found." });
   }
 
-  const limit = Math.min(100, Math.max(1, Number(req.query.limit || 25)));
-  const offset = Math.max(0, Number(req.query.offset || 0));
+  const limit = parseBoundedInt(req.query.limit, 25, 1, 100);
+  const offset = parseBoundedInt(req.query.offset, 0, 0, 100_000);
   const filter = String(req.query.filter || "ALL").toUpperCase();
 
   const where = { virtualMachineId: vm.id };
@@ -802,5 +793,93 @@ router.get("/vms/:id/status-history", requireActiveUser, async (req, res) => {
     hasMore: offset + events.length < total,
   });
 });
+
+const createConsoleSessionSchema = z.object({
+  protocol: z.enum(["SSH", "VNC"]).default("SSH"),
+});
+
+router.post(
+  "/vms/:id/console-sessions",
+  requireActiveUser,
+  async (req, res) => {
+    const parsed = createConsoleSessionSchema.safeParse(req.body || {});
+    if (!parsed.success) {
+      return res.status(400).json({ error: parsed.error.issues[0].message });
+    }
+
+    const user = req.currentUser;
+    const vm = await prisma.virtualMachine.findFirst({
+      where: { id: req.params.id, userId: user.id },
+      select: {
+        id: true,
+        name: true,
+        opennebulaVmId: true,
+        status: true,
+        ipAddress: true,
+        encryptedPrivateKey: true,
+        keyIv: true,
+        keyAuthTag: true,
+      },
+    });
+
+    if (!vm) {
+      return res.status(404).json({ error: "Virtual machine not found." });
+    }
+
+    if (vm.status !== "ACTIVE") {
+      return res.status(400).json({
+        error: `Console access requires a running VM (current status: ${vm.status}).`,
+      });
+    }
+
+    const inFlightStop = await prisma.vmLifecycleOperation.findFirst({
+      where: {
+        virtualMachineId: vm.id,
+        status: { in: ["PENDING", "SUBMITTING", "IN_PROGRESS"] },
+        action: { in: ["STOP", "FORCE_STOP", "TERMINATE"] },
+      },
+    });
+
+    if (inFlightStop) {
+      return res.status(409).json({
+        error: `Cannot open console while ${inFlightStop.action} is in progress.`,
+      });
+    }
+
+    const { protocol } = parsed.data;
+    if (
+      protocol === "SSH" &&
+      (!vm.ipAddress || !vm.encryptedPrivateKey || !vm.keyIv || !vm.keyAuthTag)
+    ) {
+      return res.status(400).json({
+        error:
+          "Portal SSH key or VM IP is unavailable. Please try the VNC Display tab instead.",
+      });
+    }
+
+    const rawTicket = crypto.randomBytes(32).toString("hex");
+    const tokenHash = hashConsoleTicket(rawTicket);
+    const expiresAt = new Date(Date.now() + 30_000);
+
+    const sessionRecord = await prisma.vmConsoleSession.create({
+      data: {
+        virtualMachineId: vm.id,
+        userId: user.id,
+        protocol,
+        tokenHash,
+        expiresAt,
+        clientIp: req.ip || null,
+      },
+    });
+
+    return res.status(201).json({
+      sessionId: sessionRecord.id,
+      protocol,
+      ticket: rawTicket,
+      expiresAt: expiresAt.toISOString(),
+      wsPath: "/api/ws/console",
+    });
+  },
+);
 
 export default router;

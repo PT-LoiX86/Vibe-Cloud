@@ -63,6 +63,11 @@ enum VmStatusEventType {
   TERMINATED
 }
 
+enum ConsoleProtocol {
+  SSH
+  VNC
+}
+
 model UserSession {
   sid    String   @id @db.VarChar
   sess   Json     @db.Json
@@ -96,6 +101,7 @@ model User {
   lifecycleOperations VmLifecycleOperation[]
   virtualMachines     VirtualMachine[]
   auditEvents         AuditEvent[]
+  consoleSessions VmConsoleSession[]
 
   @@map("users")
 }
@@ -265,6 +271,7 @@ model VirtualMachine {
   lifecycleOperations VmLifecycleOperation[]
   metricSamples       VmMetricSample[]
   statusEvents        VmStatusEvent[]
+  consoleSessions VmConsoleSession[]
 
   @@index([userId, status, createdAt])
   @@map("virtual_machines")
@@ -374,4 +381,26 @@ model HostMetricSample {
   @@unique([opennebulaHostId, sampledAt])
   @@index([opennebulaHostId, sampledAt])
   @@map("host_metric_samples")
+}
+
+model VmConsoleSession {
+  id               String          @id @default(uuid())
+  virtualMachineId String          @map("virtual_machine_id")
+  userId           String          @map("user_id")
+  protocol         ConsoleProtocol
+  tokenHash        String          @unique @map("token_hash")
+  expiresAt        DateTime        @map("expires_at")
+  consumedAt       DateTime?       @map("consumed_at")
+  connectedAt      DateTime?       @map("connected_at")
+  disconnectedAt   DateTime?       @map("disconnected_at")
+  closeReason      String?         @map("close_reason")
+  clientIp         String?         @map("client_ip")
+  createdAt        DateTime        @default(now()) @map("created_at")
+
+  virtualMachine VirtualMachine @relation(fields: [virtualMachineId], references: [id], onDelete: Cascade)
+  user           User           @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([virtualMachineId, createdAt])
+  @@index([userId, createdAt])
+  @@map("vm_console_sessions")
 }

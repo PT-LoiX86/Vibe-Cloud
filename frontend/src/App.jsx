@@ -13,6 +13,7 @@ import { AdminUsersPage } from "./pages/admin/AdminUsersPage.jsx";
 import { AdminResourcesPage } from "./pages/admin/AdminResourcesPage.jsx";
 import { AdminActivityPage } from "./pages/admin/AdminActivityPage.jsx";
 import { AdminVmsPage } from "./pages/admin/AdminVmsPage.jsx";
+import { VmConsolePopupPage } from "./pages/user/VmConsolePopupPage.jsx";
 
 function PortalShell() {
   const { user, loading } = useAuth();
@@ -40,15 +41,37 @@ function PortalShell() {
     return <PendingActivationScreen />;
   }
 
+  const consoleVmId = new URLSearchParams(window.location.search).get(
+    "consoleVmId",
+  );
+  if (consoleVmId) {
+    return <VmConsolePopupPage vmId={consoleVmId} />;
+  }
+
   const isAdmin = user.role === "ADMIN";
 
+  const handleNavigate = (tab) => {
+    if (tab !== "admin-vms") {
+      setAdminVmUserFilter("");
+      setAdminSelectedVmId(null);
+    } else {
+      setAdminVmUserFilter("");
+      setAdminSelectedVmId(null);
+    }
+    setActiveTab(tab);
+  };
+
   return (
-    <Layout activeTab={activeTab} onNavigate={setActiveTab}>
-      {activeTab === "dashboard" && <DashboardPage onNavigate={setActiveTab} />}
-      {activeTab === "catalog" && <CatalogPage onNavigate={setActiveTab} />}
-      {activeTab === "create-vm" && <CreateVmPage onNavigate={setActiveTab} />}
-      {activeTab === "activity" && <ActivityPage onNavigate={setActiveTab} />}
-      {activeTab === "my-vms" && <MyVmsPage onNavigate={setActiveTab} />}
+    <Layout activeTab={activeTab} onNavigate={handleNavigate}>
+      {activeTab === "dashboard" && (
+        <DashboardPage onNavigate={handleNavigate} />
+      )}
+      {activeTab === "catalog" && <CatalogPage onNavigate={handleNavigate} />}
+      {activeTab === "create-vm" && (
+        <CreateVmPage onNavigate={handleNavigate} />
+      )}
+      {activeTab === "activity" && <ActivityPage onNavigate={handleNavigate} />}
+      {activeTab === "my-vms" && <MyVmsPage onNavigate={handleNavigate} />}
       {activeTab === "profile" && <ProfilePage />}
 
       {activeTab === "admin-users" &&
@@ -61,7 +84,7 @@ function PortalShell() {
             }}
           />
         ) : (
-          <DashboardPage onNavigate={setActiveTab} />
+          <DashboardPage onNavigate={handleNavigate} />
         ))}
       {activeTab === "admin-resources" &&
         (isAdmin ? (
@@ -73,7 +96,7 @@ function PortalShell() {
             }}
           />
         ) : (
-          <DashboardPage onNavigate={setActiveTab} />
+          <DashboardPage onNavigate={handleNavigate} />
         ))}
       {activeTab === "admin-vms" &&
         (isAdmin ? (
@@ -83,7 +106,13 @@ function PortalShell() {
             onClearInitialSelection={() => setAdminSelectedVmId(null)}
           />
         ) : (
-          <DashboardPage onNavigate={setActiveTab} />
+          <DashboardPage onNavigate={handleNavigate} />
+        ))}
+      {activeTab === "admin-activity" &&
+        (isAdmin ? (
+          <AdminActivityPage />
+        ) : (
+          <DashboardPage onNavigate={handleNavigate} />
         ))}
     </Layout>
   );

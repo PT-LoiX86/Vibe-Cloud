@@ -1,12 +1,14 @@
-import { env } from "./config/env.js";
+import http from "node:http";
 import { createApp } from "./app.js";
+import { env } from "./config/env.js";
 import { startProvisioningWorker } from "./workers/provisioning.worker.js";
+import { attachConsoleGateway } from "./config/console-gateway.js";
 
-const app = createApp();
+const server = http.createServer(createApp());
 
-app.listen(env.port, () => {
-  console.log(
-    `Private IaaS Portal API listening on http://localhost:${env.port}`,
-  );
+attachConsoleGateway(server);
+
+server.listen(env.port, () => {
+  console.log(`Vibe-Cloud API is listening on port ${env.port}`);
   startProvisioningWorker(3000);
 });

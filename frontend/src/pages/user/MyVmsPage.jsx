@@ -10,12 +10,10 @@ import {
   Trash2,
   PowerOff,
   AlertTriangle,
-  ShieldCheck,
   Terminal,
   ArrowLeft,
   ChevronRight,
   ChevronDown,
-  Activity,
   Cpu,
   MemoryStick,
   HardDrive,
@@ -125,12 +123,28 @@ export function MyVmsPage({ onNavigate }) {
   const buildSshCommand = (vm) => {
     const sshUser = vm.operatingSystem?.defaultSshUser || "root";
     const ip = vm.ipAddress || "<assigning-ip>";
-    const keyFile = `${vm.name}-key.pem`;
+    const safeLabel =
+      String(vm.name || "my-vm")
+        .trim()
+        .toLowerCase()
+        .replace(/[^a-z0-9-]/g, "-")
+        .replace(/-+/g, "-")
+        .slice(0, 32) || "my-vm";
+    const keyFile = `${safeLabel}-key.pem`;
 
     if (terminalOs === "windows") {
       return `ssh -i "$HOME\\Downloads\\${keyFile}" ${sshUser}@${ip}`;
     }
     return `chmod 600 ${keyFile} && ssh -i ${keyFile} ${sshUser}@${ip}`;
+  };
+
+  const openConsolePopup = (vm) => {
+    const url = `${window.location.origin}/?consoleVmId=${encodeURIComponent(vm.id)}`;
+    window.open(
+      url,
+      `vibe-console-${vm.id}`,
+      "width=1120,height=720,resizable=yes,scrollbars=no,noopener=no",
+    );
   };
 
   const selectedVm = vms.find((v) => v.id === selectedVmId) || null;
@@ -242,14 +256,26 @@ export function MyVmsPage({ onNavigate }) {
             Back to My VMs
           </button>
 
-          <button
-            type="button"
-            onClick={() => load(true)}
-            className="px-3 py-2 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-xs font-medium inline-flex items-center gap-1.5"
-          >
-            <RefreshCw className="w-3.5 h-3.5" />
-            Sync Status
-          </button>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => load(true)}
+              className="px-3 py-2 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-xs font-medium inline-flex items-center gap-1.5"
+            >
+              <RefreshCw className="w-3.5 h-3.5" />
+              Sync Status
+            </button>
+
+            <button
+              type="button"
+              disabled={!isActive || isBusy}
+              onClick={() => openConsolePopup(selectedVm)}
+              className="px-3.5 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white text-xs font-semibold inline-flex items-center gap-1.5"
+            >
+              <Terminal className="w-3.5 h-3.5" />
+              Open Console
+            </button>
+          </div>
         </div>
 
         {actionError && (

@@ -11,6 +11,7 @@ import {
   rateLimit,
   requireAuth,
 } from "../middleware/auth.middleware.js";
+import { SESSION_COOKIE_NAME } from "../config/session.js";
 
 const router = Router();
 
@@ -167,29 +168,22 @@ router.post(
     });
 
     if (!latestCode) {
-      return res
-        .status(400)
-        .json({
-          error:
-            "No active verification code found. Please request a new code.",
-        });
+      return res.status(400).json({
+        error: "No active verification code found. Please request a new code.",
+      });
     }
 
     if (latestCode.expiresAt < new Date()) {
-      return res
-        .status(400)
-        .json({
-          error: "Verification code has expired. Please request a new code.",
-        });
+      return res.status(400).json({
+        error: "Verification code has expired. Please request a new code.",
+      });
     }
 
     if (latestCode.attemptCount >= env.emailCodeMaxAttempts) {
-      return res
-        .status(400)
-        .json({
-          error:
-            "Too many invalid attempts. Please request a new verification code.",
-        });
+      return res.status(400).json({
+        error:
+          "Too many invalid attempts. Please request a new verification code.",
+      });
     }
 
     if (hashCode(parsed.data.code) !== latestCode.codeHash) {
@@ -256,11 +250,9 @@ router.post(
       const elapsedSec = (Date.now() - latestCode.sentAt.getTime()) / 1000;
       if (elapsedSec < env.emailCodeResendSeconds) {
         const waitSec = Math.ceil(env.emailCodeResendSeconds - elapsedSec);
-        return res
-          .status(429)
-          .json({
-            error: `Please wait ${waitSec} seconds before requesting another code.`,
-          });
+        return res.status(429).json({
+          error: `Please wait ${waitSec} seconds before requesting another code.`,
+        });
       }
     }
 
@@ -289,12 +281,10 @@ router.post(
       });
     } catch (err) {
       console.error("SMTP resend failed:", err.message);
-      return res
-        .status(502)
-        .json({
-          error:
-            "Unable to send email via SMTP. Please check server SMTP settings.",
-        });
+      return res.status(502).json({
+        error:
+          "Unable to send email via SMTP. Please check server SMTP settings.",
+      });
     }
 
     return res.json({
@@ -362,6 +352,9 @@ router.post(
       });
     }
 
+    await new Promise((resolve, reject) => {
+      req.session.regenerate((err) => (err ? reject(err) : resolve()));
+    });
     req.session.userId = user.id;
     const csrfToken = ensureCsrfToken(req);
 
@@ -381,7 +374,12 @@ router.post(
 
 router.post("/logout", requireAuth, (req, res) => {
   req.session.destroy(() => {
-    res.clearCookie("connect.sid");
+    res.clearCookie(SESSION_COOKIE_NAME, {
+      httpOnly: true,
+      sameSite: "lax",
+      secure: env.isProd,
+      path: "/",
+    });
     res.json({ message: "Signed out." });
   });
 });

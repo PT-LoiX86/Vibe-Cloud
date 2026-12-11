@@ -1,35 +1,35 @@
 import crypto from "node:crypto";
 import xmlrpc from "xmlrpc";
+import { env } from "../../config/env.js";
 
-const XMLRPC_URL =
-  process.env.OPENNEBULA_XMLRPC_URL || "http://127.0.0.1:2633/RPC2";
-const SERVER_USER = process.env.OPENNEBULA_SERVER_AUTH_USER || "portal_server";
-const SERVER_SECRET = process.env.OPENNEBULA_SERVER_AUTH_SECRET || "";
-
-const url = new URL(XMLRPC_URL);
-const client = xmlrpc.createClient({
+const url = new URL(env.oneXmlrpcUrl);
+const isHttps = url.protocol === "https:";
+const clientOptions = {
   host: url.hostname,
-  port: Number(url.port || 2633),
+  port: Number(url.port || (isHttps ? 443 : 2633)),
   path: url.pathname || "/RPC2",
-});
+};
+const client = isHttps
+  ? xmlrpc.createSecureClient(clientOptions)
+  : xmlrpc.createClient(clientOptions);
 
 export function buildServerCipherSession(
-  targetUser = SERVER_USER,
+  targetUser = env.oneServerUser,
   ttlSeconds = 300,
 ) {
-  if (!SERVER_SECRET) {
+  if (!env.oneServerSecret) {
     throw new Error("OPENNEBULA_SERVER_AUTH_SECRET is not configured");
   }
 
   const sha256Hex = crypto
     .createHash("sha256")
-    .update(SERVER_SECRET.trim())
+    .update(env.oneServerSecret.trim())
     .digest("hex");
   const key = Buffer.from(sha256Hex.slice(0, 32), "utf8");
   const iv = key.subarray(0, 16);
 
   const expires = Math.floor(Date.now() / 1000) + ttlSeconds;
-  const payload = `${SERVER_USER}:${targetUser}:${expires}`;
+  const payload = `${env.oneServerUser}:${targetUser}:${expires}`;
 
   const cipher = crypto.createCipheriv("aes-256-cbc", key, iv);
   const encrypted = Buffer.concat([
@@ -37,11 +37,16 @@ export function buildServerCipherSession(
     cipher.final(),
   ]).toString("base64");
 
-  return `${SERVER_USER}:${targetUser}:${encrypted}`;
+  return `${env.oneServerUser}:${targetUser}:${encrypted}`;
 }
 
-export function callOne(method, params = [], targetUser = SERVER_USER) {
-  const session = buildServerCipherSession(targetUser);
+export function callOne(method, params = [], targetUser = env.oneServerUser) {
+  let session;
+  try {
+    session = buildServerCipherSession(targetUser);
+  } catch (err) {
+    return Promise.reject(err);
+  }
 
   return new Promise((resolve, reject) => {
     client.methodCall(method, [session, ...params], (err, value) => {
@@ -64,6 +69,12 @@ export function callOne(method, params = [], targetUser = SERVER_USER) {
           2,
         );
         return reject(transportErr);
+      }
+
+      if (!Array.isArray(value)) {
+        return reject(
+          new Error(`Unexpected XML-RPC response format for ${method}`),
+        );
       }
 
       const [success, payload, errorCode] = value;
