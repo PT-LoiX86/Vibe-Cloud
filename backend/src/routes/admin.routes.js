@@ -2,6 +2,7 @@ import { Router } from "express";
 import { z } from "zod";
 import { prisma } from "../config/prisma.js";
 import { requireAdmin } from "../middleware/auth.middleware.js";
+import { env } from "../config/env.js";
 import {
   provisionOpenNebulaUser,
   applyUserQuota,
@@ -18,8 +19,60 @@ import { recordVmStatusEvent } from "../services/vm-status-event.service.js";
 
 const router = Router();
 
+const USER_PUBLIC_SELECT = {
+  id: true,
+  username: true,
+  email: true,
+  role: true,
+  accountStatus: true,
+  emailVerifiedAt: true,
+  opennebulaUserId: true,
+  opennebulaUsername: true,
+  quotaMaxVms: true,
+  quotaMaxMemoryMb: true,
+  quotaMaxCpu: true,
+  quotaMaxDiskGb: true,
+  rejectionReason: true,
+  createdAt: true,
+  activatedAt: true,
+};
+
+const VALID_ACCOUNT_STATUSES = new Set([
+  "PENDING_EMAIL_VERIFICATION",
+  "PENDING_ADMIN_ACTIVATION",
+  "PROVISIONING_OPENNEBULA_IDENTITY",
+  "ACTIVE",
+  "REJECTED",
+  "SUSPENDED",
+]);
+
+const VALID_VM_STATUSES = new Set([
+  "ACTIVE",
+  "UNDEPLOYED",
+  "POWEROFF",
+  "SUSPENDED",
+  "TERMINATED",
+  "ERROR",
+]);
+
+const quotaUpdateSchema = z.object({
+  quotaMaxVms: z.coerce.number().int().min(1).max(50),
+  quotaMaxMemoryMb: z.coerce.number().int().min(256).max(65536),
+  quotaMaxCpu: z.coerce.number().min(0.5).max(64),
+  quotaMaxDiskGb: z.coerce.number().int().min(1).max(2000),
+});
+
+function parseBoundedInt(raw, fallback, min, max) {
+  const num = Number(raw);
+  if (!Number.isFinite(num)) return fallback;
+  return Math.min(max, Math.max(min, Math.trunc(num)));
+}
+
 router.get("/admin/users", requireAdmin, async (req, res) => {
   const status = req.query.status ? String(req.query.status) : undefined;
+  if (status && !VALID_ACCOUNT_STATUSES.has(status)) {
+    return res.status(400).json({ error: "Invalid account status filter." });
+  }
   const where = status ? { accountStatus: status } : {};
 
   const users = await prisma.user.findMany({
@@ -55,6 +108,7 @@ router.get("/admin/users", requireAdmin, async (req, res) => {
 router.post("/admin/users/:id/activate", requireAdmin, async (req, res) => {
   const targetUser = await prisma.user.findUnique({
     where: { id: req.params.id },
+    select: USER_PUBLIC_SELECT,
   });
   if (!targetUser) {
     return res.status(404).json({ error: "User not found." });
@@ -66,14 +120,28 @@ router.post("/admin/users/:id/activate", requireAdmin, async (req, res) => {
     });
   }
 
-  if (targetUser.accountStatus === "ACTIVE" && targetUser.opennebulaUserId) {
+  if (
+    targetUser.accountStatus === "ACTIVE" &&
+    targetUser.opennebulaUserId !== null
+  ) {
     return res.json({ message: "User is already active.", user: targetUser });
   }
 
-  await prisma.user.update({
-    where: { id: targetUser.id },
+  const claimed = await prisma.user.updateMany({
+    where: {
+      id: targetUser.id,
+      accountStatus: {
+        in: ["PENDING_ADMIN_ACTIVATION", "REJECTED", "SUSPENDED"],
+      },
+    },
     data: { accountStatus: "PROVISIONING_OPENNEBULA_IDENTITY" },
   });
+
+  if (claimed.count === 0) {
+    return res.status(409).json({
+      error: "Account activation is already in progress.",
+    });
+  }
 
   try {
     const mapped = await provisionOpenNebulaUser(
@@ -104,6 +172,7 @@ router.post("/admin/users/:id/activate", requireAdmin, async (req, res) => {
         activatedAt: new Date(),
         rejectionReason: null,
       },
+      select: USER_PUBLIC_SELECT,
     });
 
     await recordAudit({
@@ -121,20 +190,13 @@ router.post("/admin/users/:id/activate", requireAdmin, async (req, res) => {
   } catch (err) {
     await prisma.user.update({
       where: { id: targetUser.id },
-      data: { accountStatus: "PENDING_ADMIN_ACTIVATION" },
+      data: { accountStatus: targetUser.accountStatus },
     });
 
     return res.status(502).json({
       error: `OpenNebula identity provisioning failed: ${err.message}. You can safely retry activation.`,
     });
   }
-});
-
-const quotaUpdateSchema = z.object({
-  quotaMaxVms: z.number().int().min(1).max(20),
-  quotaMaxMemoryMb: z.number().int().min(256).max(16384),
-  quotaMaxCpu: z.number().min(0.5).max(16),
-  quotaMaxDiskGb: z.number().int().min(1).max(200),
 });
 
 router.put("/admin/users/:id/quota", requireAdmin, async (req, res) => {
@@ -174,6 +236,7 @@ router.put("/admin/users/:id/quota", requireAdmin, async (req, res) => {
         quotaMaxCpu,
         quotaMaxDiskGb,
       },
+      select: USER_PUBLIC_SELECT,
     });
 
     await recordAudit({
@@ -217,6 +280,7 @@ router.post("/admin/users/:id/reject", requireAdmin, async (req, res) => {
       accountStatus: "REJECTED",
       rejectionReason: reason,
     },
+    select: USER_PUBLIC_SELECT,
   });
 
   await recordAudit({
@@ -246,6 +310,7 @@ router.post("/admin/users/:id/suspend", requireAdmin, async (req, res) => {
   const updated = await prisma.user.update({
     where: { id: targetUser.id },
     data: { accountStatus: "SUSPENDED" },
+    select: USER_PUBLIC_SELECT,
   });
 
   await recordAudit({
@@ -274,7 +339,25 @@ router.get("/admin/provisioning-operations", requireAdmin, async (req, res) => {
     prisma.provisioningOperation.findMany({
       orderBy: { createdAt: "desc" },
       take: 50,
-      include: {
+      select: {
+        id: true,
+        userId: true,
+        requestMode: true,
+        requestedName: true,
+        operatingSystemId: true,
+        vmOfferingId: true,
+        vcpu: true,
+        cpuCapacity: true,
+        memoryMb: true,
+        rootDiskGb: true,
+        opennebulaTemplateId: true,
+        opennebulaVmId: true,
+        status: true,
+        failureCode: true,
+        failureMessage: true,
+        createdAt: true,
+        updatedAt: true,
+        completedAt: true,
         user: {
           select: { username: true, email: true, opennebulaUsername: true },
         },
@@ -491,6 +574,9 @@ router.get("/admin/vms", requireAdmin, async (req, res) => {
   if (statusFilter === "STOPPED") {
     where.status = { in: ["UNDEPLOYED", "POWEROFF", "SUSPENDED"] };
   } else if (statusFilter) {
+    if (!VALID_VM_STATUSES.has(statusFilter)) {
+      return res.status(400).json({ error: "Invalid VM status filter." });
+    }
     where.status = statusFilter;
   } else if (!includeTerminated) {
     where.status = { not: "TERMINATED" };
@@ -578,10 +664,6 @@ router.get("/admin/vms/:id/monitoring", requireAdmin, async (req, res) => {
     ? rawRange
     : "1h";
 
-  const existingCount = await prisma.vmMetricSample.count({
-    where: { virtualMachineId: vm.id },
-  });
-
   const latestExisting = await prisma.vmMetricSample.findFirst({
     where: { virtualMachineId: vm.id },
     orderBy: { sampledAt: "desc" },
@@ -593,10 +675,7 @@ router.get("/admin/vms/:id/monitoring", requireAdmin, async (req, res) => {
 
   if (isStaleOrEmpty && vm.status === "ACTIVE") {
     try {
-      const actor =
-        vm.user?.opennebulaUsername ||
-        process.env.OPENNEBULA_SERVER_AUTH_USER ||
-        "portal_server";
+      const actor = vm.user?.opennebulaUsername || env.oneServerUser;
       const backfill = await fetchVmMonitoringBackfill(
         actor,
         vm.opennebulaVmId,
@@ -687,8 +766,8 @@ router.get("/admin/vms/:id/status-history", requireAdmin, async (req, res) => {
     return res.status(404).json({ error: "Virtual machine not found." });
   }
 
-  const limit = Math.min(100, Math.max(1, Number(req.query.limit || 25)));
-  const offset = Math.max(0, Number(req.query.offset || 0));
+  const limit = parseBoundedInt(req.query.limit, 25, 1, 100);
+  const offset = parseBoundedInt(req.query.offset, 0, 0, 100_000);
   const filter = String(req.query.filter || "ALL").toUpperCase();
 
   const where = { virtualMachineId: vm.id };

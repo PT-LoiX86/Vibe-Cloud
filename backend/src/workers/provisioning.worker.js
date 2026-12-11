@@ -501,15 +501,26 @@ async function processLifecycleOperation(op) {
       if (live.outcome === "FAILED" && op.action !== "TERMINATE") {
         const failMsg =
           live.failureMessage || `VM entered error state during ${op.action}.`;
-        await prisma.vmLifecycleOperation.update({
-          where: { id: op.id },
-          data: {
-            status: "FAILED",
-            failureCode: live.failureCode || "LIFECYCLE_FAILED",
-            failureMessage: failMsg,
-            completedAt: new Date(),
-          },
-        });
+        const nextStatus = live.dbStatus || "ERROR";
+        await prisma.$transaction([
+          prisma.vmLifecycleOperation.update({
+            where: { id: op.id },
+            data: {
+              status: "FAILED",
+              failureCode: live.failureCode || "LIFECYCLE_FAILED",
+              failureMessage: failMsg,
+              completedAt: new Date(),
+            },
+          }),
+          prisma.virtualMachine.update({
+            where: { id: op.virtualMachineId },
+            data: {
+              status: nextStatus,
+              lcmState: live.lcmLabel || live.stateLabel || null,
+              lastSyncedAt: new Date(),
+            },
+          }),
+        ]);
 
         await recordVmStatusEvent({
           virtualMachineId: op.virtualMachineId,

@@ -30,21 +30,50 @@ const LCM_STATE_LABELS = {
   10: "EPILOG_STOP",
   11: "EPILOG",
   12: "SHUTDOWN",
-  13: "PROLOG_MIGRATE_FAILURE",
-  14: "PROLOG_FAILURE",
-  15: "EPILOG_FAILURE",
-  16: "BOOT_FAILURE",
-  17: "BOOT_MIGRATE_FAILURE",
-  18: "PROLOG_RESUME_FAILURE",
-  19: "EPILOG_STOP_FAILURE",
-  20: "BOOT_STOPPED_FAILURE",
-  21: "BOOT_UNDEPLOY_FAILURE",
-  22: "PROLOG_UNDEPLOY_FAILURE",
-  23: "EPILOG_UNDEPLOY_FAILURE",
+  13: "UNKNOWN",
+  14: "HOTPLUG",
+  15: "SHUTDOWN_POWEROFF",
+  16: "BOOT_UNKNOWN",
+  17: "BOOT_POWEROFF",
+  18: "BOOT_SUSPENDED",
+  19: "BOOT_STOPPED",
+  20: "CLEANUP_DELETE",
+  21: "HOTPLUG_SNAPSHOT",
+  22: "HOTPLUG_NIC",
+  23: "HOTPLUG_SAVEAS",
+  24: "HOTPLUG_SAVEAS_POWEROFF",
+  25: "HOTPLUG_SAVEAS_SUSPENDED",
+  26: "SHUTDOWN_UNDEPLOY",
+  27: "EPILOG_UNDEPLOY",
+  28: "PROLOG_UNDEPLOY",
+  29: "BOOT_UNDEPLOY",
+  30: "HOTPLUG_PROLOG_POWEROFF",
+  31: "HOTPLUG_EPILOG_POWEROFF",
+  32: "BOOT_MIGRATE",
+  36: "BOOT_FAILURE",
+  37: "BOOT_MIGRATE_FAILURE",
+  38: "PROLOG_MIGRATE_FAILURE",
+  39: "PROLOG_FAILURE",
+  40: "EPILOG_FAILURE",
+  41: "EPILOG_STOP_FAILURE",
+  42: "EPILOG_UNDEPLOY_FAILURE",
+  43: "PROLOG_MIGRATE_POWEROFF",
+  44: "PROLOG_MIGRATE_POWEROFF_FAILURE",
+  45: "PROLOG_MIGRATE_SUSPEND",
+  46: "PROLOG_MIGRATE_SUSPEND_FAILURE",
+  47: "BOOT_UNDEPLOY_FAILURE",
+  48: "BOOT_STOPPED_FAILURE",
+  49: "PROLOG_RESUME_FAILURE",
+  50: "PROLOG_UNDEPLOY_FAILURE",
+  51: "DISK_SNAPSHOT_POWEROFF",
+  60: "PROLOG_MIGRATE_UNKNOWN_FAILURE",
+  61: "DISK_RESIZE",
+  62: "DISK_RESIZE_POWEROFF",
+  63: "DISK_RESIZE_UNDEPLOYED",
 };
 
 const TERMINAL_LCM_FAILURES = new Set([
-  13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23,
+  36, 37, 38, 39, 40, 41, 42, 44, 46, 47, 48, 49, 50, 60,
 ]);
 
 const ACTION_TO_ONE_COMMAND = {
@@ -157,18 +186,29 @@ export async function instantiateVmForUser({
 }) {
   const safeName = escapeOneString(vmName);
 
-  // Combine user key and portal-managed vault key on separate lines for authorized_keys
+  // Combine user key and portal-managed vault key on separate real lines for authorized_keys
   const rawKeys = [sshPublicKey, portalPublicKey]
     .map((k) => String(k || "").trim())
     .filter(Boolean);
   const uniqueKeys = [...new Set(rawKeys)];
-  const combinedKeys = uniqueKeys.map((k) => escapeOneString(k)).join("\\n");
+  const combinedKeys = uniqueKeys.map((k) => escapeOneString(k)).join("\n");
+
+  // Normalize literal "\n" sequences in authorized_keys (needed for Alpine BusyBox one-context)
+  const normalizeKeysScript = [
+    "#!/bin/sh",
+    "for f in /root/.ssh/authorized_keys /home/*/.ssh/authorized_keys; do",
+    '  [ -f "$f" ] && awk \'{gsub(/\\\\n/, "\\n"); print}\' "$f" > "$f.tmp" && mv "$f.tmp" "$f" && chmod 600 "$f"',
+    "done",
+  ].join("\n");
+  const startScriptBase64 = Buffer.from(normalizeKeysScript, "utf8").toString(
+    "base64",
+  );
 
   const extraTemplate = [
     `CPU = "${Number(cpuCapacity).toFixed(2)}"`,
     `VCPU = "${Number(vcpu)}"`,
     `MEMORY = "${Number(memoryMb)}"`,
-    `CONTEXT = [ NETWORK = "YES", SSH_PUBLIC_KEY = "${combinedKeys}" ]`,
+    `CONTEXT = [ NETWORK = "YES", SSH_PUBLIC_KEY = "${combinedKeys}", START_SCRIPT_BASE64 = "${startScriptBase64}" ]`,
   ].join("\n");
 
   const vmId = await callOne(

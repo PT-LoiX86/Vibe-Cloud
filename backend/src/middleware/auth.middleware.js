@@ -75,6 +75,12 @@ export function requireAdmin(req, res, next) {
 }
 
 const buckets = new Map();
+setInterval(() => {
+  const now = Date.now();
+  for (const [key, record] of buckets.entries()) {
+    if (now > record.resetAt) buckets.delete(key);
+  }
+}, 5 * 60_000).unref();
 export function rateLimit({
   windowMs = 60_000,
   max = 10,
@@ -91,11 +97,9 @@ export function rateLimit({
     record.count += 1;
     buckets.set(key, record);
     if (record.count > max) {
-      return res
-        .status(429)
-        .json({
-          error: "Too many requests. Please wait a moment and try again.",
-        });
+      return res.status(429).json({
+        error: "Too many requests. Please wait a moment and try again.",
+      });
     }
     return next();
   };

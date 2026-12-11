@@ -1,9 +1,17 @@
 import "dotenv/config";
 
+const nodeEnv = process.env.NODE_ENV || "development";
+const appOrigin = (process.env.APP_ORIGIN || "http://localhost:5173").replace(
+  /\/+$/,
+  "",
+);
+
 export const env = {
-  nodeEnv: process.env.NODE_ENV || "development",
+  nodeEnv,
+  isProd: nodeEnv === "production",
   port: Number(process.env.PORT || 3000),
-  appOrigin: process.env.APP_ORIGIN || "http://localhost:5173",
+  appOrigin,
+  frontendOrigin: appOrigin,
   databaseUrl: process.env.DATABASE_URL,
   sessionSecret: process.env.SESSION_SECRET || "dev-change-me-session-secret",
   vmKeyEncryptionSecret:

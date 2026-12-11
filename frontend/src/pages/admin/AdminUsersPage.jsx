@@ -19,7 +19,9 @@ export function AdminUsersPage({ onViewUserVms }) {
 
   const load = useCallback(() => {
     const query = filter ? `?status=${encodeURIComponent(filter)}` : "";
-    apiFetch(`/api/admin/users${query}`).then((d) => setUsers(d.users));
+    apiFetch(`/api/admin/users${query}`)
+      .then((d) => setUsers(d.users || []))
+      .catch((err) => setError(err.message));
   }, [filter]);
 
   useEffect(() => {
@@ -103,6 +105,8 @@ export function AdminUsersPage({ onViewUserVms }) {
         >
           <option value="PENDING_ADMIN_ACTIVATION">Awaiting Activation</option>
           <option value="ACTIVE">Active Users</option>
+          <option value="SUSPENDED">Suspended</option>
+          <option value="REJECTED">Rejected</option>
           <option value="PENDING_EMAIL_VERIFICATION">Unverified Email</option>
           <option value="">All Accounts</option>
         </select>
@@ -214,6 +218,18 @@ export function AdminUsersPage({ onViewUserVms }) {
                         Suspend
                       </button>
                     )}
+                    {(u.accountStatus === "SUSPENDED" ||
+                      u.accountStatus === "REJECTED") &&
+                      u.role !== "ADMIN" && (
+                        <button
+                          disabled={busyId === u.id}
+                          onClick={() => handleAction(u.id, "activate")}
+                          className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold inline-flex items-center gap-1"
+                        >
+                          <UserCheck className="w-3.5 h-3.5" />
+                          {busyId === u.id ? "Activating..." : "Reactivate"}
+                        </button>
+                      )}
                   </td>
                 </tr>
               ))
