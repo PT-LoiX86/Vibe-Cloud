@@ -7,7 +7,6 @@ import {
   provisionOpenNebulaUser,
   applyUserQuota,
 } from "../integrations/opennebula/identity.service.js";
-import { getInfrastructureCapacity } from "../integrations/opennebula/inventory.service.js";
 import { recordAudit } from "../services/audit.service.js";
 import {
   RANGE_TO_MS,
@@ -16,6 +15,10 @@ import {
   fetchVmMonitoringBackfill,
 } from "../integrations/opennebula/monitoring.service.js";
 import { recordVmStatusEvent } from "../services/vm-status-event.service.js";
+import {
+  getInfrastructureCapacity,
+  computeDynamicQuotaLimits,
+} from "../integrations/opennebula/inventory.service.js";
 
 const router = Router();
 
@@ -56,12 +59,22 @@ const VALID_VM_STATUSES = new Set([
 ]);
 
 const quotaUpdateSchema = z.object({
-  quotaMaxVms: z.coerce.number().int().min(1).max(50),
-  quotaMaxMemoryMb: z.coerce.number().int().min(256).max(65536),
-  quotaMaxCpu: z.coerce.number().min(0.5).max(64),
-  quotaMaxDiskGb: z.coerce.number().int().min(1).max(2000),
+  quotaMaxVms: z.coerce.number().int().min(1),
+  quotaMaxMemoryMb: z.coerce.number().int().min(256),
+  quotaMaxCpu: z.coerce.number().min(0.5),
+  quotaMaxDiskGb: z.coerce.number().int().min(1),
 });
 
+router.get("/admin/quota-limits", requireAdmin, async (req, res) => {
+  try {
+    const infra = await getInfrastructureCapacity();
+    return res.json(computeDynamicQuotaLimits(infra));
+  } catch (err) {
+    return res.status(502).json({
+      error: `Failed to compute dynamic quota limits: ${err.message}`,
+    });
+  }
+});
 function parseBoundedInt(raw, fallback, min, max) {
   const num = Number(raw);
   if (!Number.isFinite(num)) return fallback;
@@ -216,6 +229,31 @@ router.put("/admin/users/:id/quota", requireAdmin, async (req, res) => {
     parsed.data;
 
   try {
+    const infra = await getInfrastructureCapacity();
+    const { limits } = computeDynamicQuotaLimits(infra);
+
+    const violations = [];
+    if (quotaMaxVms > limits.maxVms) {
+      violations.push(`Max VMs cannot exceed ${limits.maxVms}`);
+    }
+    if (quotaMaxMemoryMb > limits.maxMemoryMb) {
+      violations.push(`Max Memory cannot exceed ${limits.maxMemoryMb} MB`);
+    }
+    if (quotaMaxCpu > limits.maxCpu) {
+      violations.push(`Max CPU cannot exceed ${limits.maxCpu} units`);
+    }
+    if (quotaMaxDiskGb > limits.maxDiskGb) {
+      violations.push(`Max Storage cannot exceed ${limits.maxDiskGb} GB`);
+    }
+
+    if (violations.length > 0) {
+      return res.status(400).json({
+        code: "QUOTA_EXCEEDS_HOST_POLICY",
+        error: `Requested quota exceeds current host limits: ${violations.join("; ")}.`,
+        limits,
+      });
+    }
+
     if (
       targetUser.opennebulaUserId !== null &&
       targetUser.opennebulaUserId !== 0

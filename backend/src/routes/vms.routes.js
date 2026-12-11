@@ -245,6 +245,7 @@ router.post("/vms", requireActiveUser, async (req, res) => {
 
     const uq = quotaInfo.userQuotas;
     const reqDiskMb = rootDiskGb * 1024;
+    const reqCpuUnits = Math.round(cpuCapacity * 100);
 
     const dbUsedVms = nonTerminatedVms.length + inFlightBuilds.length;
     const dbUsedMem = [...nonTerminatedVms, ...inFlightBuilds].reduce(
@@ -311,12 +312,13 @@ router.post("/vms", requireActiveUser, async (req, res) => {
 
     if (
       infra.summary.availableMemoryMb < memoryMb ||
+      infra.summary.availableCpuUnits < reqCpuUnits ||
       infra.summary.availableDiskMb < reqDiskMb
     ) {
       return res.status(409).json({
         code: "INSUFFICIENT_CAPACITY",
         error:
-          "The physical lab server does not currently have enough free memory or disk space for this VM size.",
+          "The physical lab server does not currently have enough free CPU, memory, or disk space for this VM size.",
       });
     }
   } catch (err) {

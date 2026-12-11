@@ -215,6 +215,7 @@ export async function getInfrastructureCapacity() {
   );
 
   const systemDs = datastores.find((d) => d.type === "SYSTEM") || datastores[0];
+  const totalDiskMb = systemDs ? systemDs.totalMb : 0;
   const availableDiskMb = systemDs ? systemDs.freeMb : 0;
 
   return {
@@ -230,6 +231,59 @@ export async function getInfrastructureCapacity() {
       usedCpuUnits,
       availableCpuUnits,
       availableDiskMb,
+      totalDiskMb,
+    },
+  };
+}
+
+function floorToStep(value, step, min) {
+  const floored = Math.floor(value / step) * step;
+  return Math.max(min, Number(floored.toFixed(2)));
+}
+
+export function computeDynamicQuotaLimits(infra) {
+  const { totalCpuUnits, totalMemoryMb, totalDiskMb } = infra.summary;
+
+  if (totalCpuUnits <= 0 || totalMemoryMb <= 0 || totalDiskMb <= 0) {
+    throw new Error(
+      "No monitored OpenNebula hosts or datastores reported usable capacity.",
+    );
+  }
+
+  const hostCpuCores = Number((totalCpuUnits / 100).toFixed(2));
+  const hostDiskGb = Math.floor(totalDiskMb / 1024);
+
+  const maxCpu = floorToStep(hostCpuCores * env.quotaUserCpuRatio, 0.5, 0.5);
+  const maxMemoryMb = floorToStep(
+    totalMemoryMb * env.quotaUserMemoryRatio,
+    256,
+    256,
+  );
+  const maxDiskGb = floorToStep(hostDiskGb * env.quotaUserDiskRatio, 1, 1);
+  const maxVms = Math.max(
+    1,
+    Math.min(
+      Math.floor(maxCpu / env.quotaMinVmCpu),
+      Math.floor(maxMemoryMb / env.quotaMinVmMemoryMb),
+    ),
+  );
+
+  return {
+    host: {
+      cpuCores: hostCpuCores,
+      memoryMb: totalMemoryMb,
+      diskGb: hostDiskGb,
+    },
+    ratios: {
+      cpu: env.quotaUserCpuRatio,
+      memory: env.quotaUserMemoryRatio,
+      disk: env.quotaUserDiskRatio,
+    },
+    limits: {
+      maxVms,
+      maxMemoryMb,
+      maxCpu,
+      maxDiskGb,
     },
   };
 }
