@@ -1,3 +1,5 @@
 pack-code.sh
 codebase-snapshot.txt
 .env
+backend-snapshot.txt
+frontend-snapshot.txt
