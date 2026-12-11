@@ -59,7 +59,7 @@ export async function applyUserQuota(
 ) {
   const adminActor = env.oneServerUser;
   const diskMb = Math.round(Number(maxDiskGb) * 1024);
-  const quotaTemplate = `VM = [ VMS = ${Number(maxVms)}, MEMORY = ${Number(maxMemoryMb)}, CPU = ${Number(maxCpu).toFixed(2)}, DISK_SIZE = ${diskMb} ]`;
+  const quotaTemplate = `VM = [ VMS = ${Number(maxVms)}, MEMORY = ${Number(maxMemoryMb)}, CPU = ${Number(maxCpu).toFixed(2)}, SYSTEM_DISK_SIZE = ${diskMb} ]`;
   await callOne(
     "one.user.quota",
     [Number(opennebulaUserId), quotaTemplate],

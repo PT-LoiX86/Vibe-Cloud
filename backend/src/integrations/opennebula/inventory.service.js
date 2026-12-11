@@ -18,10 +18,13 @@ function toNumber(val, fallback = 0) {
   return Number.isFinite(num) ? num : fallback;
 }
 
+function firstNode(val) {
+  return Array.isArray(val) ? val[0] : val;
+}
+
 function extractVmQuota(quotaBlock) {
-  const vmEntry = Array.isArray(quotaBlock?.VM)
-    ? quotaBlock.VM[0]
-    : quotaBlock?.VM;
+  const block = firstNode(quotaBlock);
+  const vmEntry = firstNode(block?.VM);
   if (!vmEntry) {
     return {
       vms: { used: 0, limit: null },
@@ -31,25 +34,32 @@ function extractVmQuota(quotaBlock) {
     };
   }
 
-  const parseLimit = (val) =>
-    val === undefined || val === null || Number(val) < 0 ? null : Number(val);
+  const parseLimit = (val) => {
+    const scalar = extractScalar(val);
+    if (scalar === null || scalar === undefined || scalar === "") return null;
+    const num = Number(scalar);
+    return !Number.isFinite(num) || num < 0 ? null : num;
+  };
 
   return {
     vms: {
-      used: Number(vmEntry.VMS_USED || 0),
+      used: toNumber(vmEntry.VMS_USED, 0),
       limit: parseLimit(vmEntry.VMS),
     },
     memoryMb: {
-      used: Number(vmEntry.MEMORY_USED || 0),
+      used: toNumber(vmEntry.MEMORY_USED, 0),
       limit: parseLimit(vmEntry.MEMORY),
     },
     cpu: {
-      used: Number(vmEntry.CPU_USED || 0),
+      used: toNumber(vmEntry.CPU_USED, 0),
       limit: parseLimit(vmEntry.CPU),
     },
     diskMb: {
-      used: Number(vmEntry.DISK_SIZE_USED || 0),
-      limit: parseLimit(vmEntry.DISK_SIZE),
+      used: toNumber(
+        vmEntry.SYSTEM_DISK_SIZE_USED ?? vmEntry.DISK_SIZE_USED,
+        0,
+      ),
+      limit: parseLimit(vmEntry.SYSTEM_DISK_SIZE ?? vmEntry.DISK_SIZE),
     },
   };
 }
@@ -57,8 +67,8 @@ function extractVmQuota(quotaBlock) {
 export async function getUserQuotaAndUsage(opennebulaUsername) {
   const userXml = await callOne("one.user.info", [-1], opennebulaUsername);
   const userParsed = parseOneXml(userXml);
-  const userObj = userParsed?.USER || {};
-  const gid = Number(userObj.GID ?? env.oneDefaultGroupId);
+  const userObj = firstNode(userParsed?.USER) || {};
+  const gid = toNumber(userObj.GID, env.oneDefaultGroupId);
 
   const userQuotas = extractVmQuota(userObj.VM_QUOTA);
 
@@ -66,16 +76,26 @@ export async function getUserQuotaAndUsage(opennebulaUsername) {
   try {
     const groupXml = await callOne("one.group.info", [gid], env.oneServerUser);
     const groupParsed = parseOneXml(groupXml);
-    groupQuotas = extractVmQuota(groupParsed?.GROUP?.VM_QUOTA);
+    const groupObj = firstNode(groupParsed?.GROUP) || {};
+    groupQuotas = extractVmQuota(groupObj.VM_QUOTA);
   } catch {
     groupQuotas = null;
   }
 
+  const rawId = extractScalar(userObj.ID);
+  const opennebulaUserId =
+    rawId !== null &&
+    rawId !== undefined &&
+    rawId !== "" &&
+    Number.isFinite(Number(rawId))
+      ? Number(rawId)
+      : null;
+
   return {
-    opennebulaUserId: Number(userObj.ID),
-    opennebulaUsername: userObj.NAME,
+    opennebulaUserId,
+    opennebulaUsername: extractScalar(userObj.NAME) ?? opennebulaUsername,
     groupId: gid,
-    groupName: userObj.GNAME || "users",
+    groupName: extractScalar(userObj.GNAME) || "users",
     userQuotas,
     groupQuotas,
   };
