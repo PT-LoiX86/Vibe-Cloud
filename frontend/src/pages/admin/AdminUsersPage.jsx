@@ -177,71 +177,75 @@ export function AdminUsersPage({ onViewUserVms }) {
                       ? `${u.opennebulaUsername} (#${u.opennebulaUserId})`
                       : "—"}
                   </td>
-                  <td className="px-5 py-4 text-right space-x-2">
-                    {u.role !== "ADMIN" && (
-                      <button
-                        type="button"
-                        disabled={busyId === u.id}
-                        onClick={() => openQuotaModal(u)}
-                        className="px-2.5 py-1.5 rounded-lg border border-slate-300 text-slate-700 hover:bg-slate-50 text-xs font-semibold inline-flex items-center gap-1"
-                      >
-                        <SlidersHorizontal className="w-3.5 h-3.5" />
-                        Quota
-                      </button>
-                    )}
-
-                    {u.role !== "ADMIN" && onViewUserVms && (
-                      <button
-                        type="button"
-                        onClick={() => onViewUserVms(u.id)}
-                        className="px-2.5 py-1.5 rounded-lg border border-indigo-200 bg-indigo-50/70 text-indigo-700 hover:bg-indigo-100 text-xs font-semibold inline-flex items-center gap-1"
-                      >
-                        VMs ({u._count?.virtualMachines ?? 0})
-                      </button>
-                    )}
-
-                    {u.accountStatus === "PENDING_ADMIN_ACTIVATION" && (
-                      <>
+                  <td className="px-5 py-4 whitespace-nowrap">
+                    <div className="flex items-center justify-end gap-2">
+                      {u.role !== "ADMIN" && u.accountStatus === "ACTIVE" && (
                         <button
+                          type="button"
                           disabled={busyId === u.id}
-                          onClick={() => handleAction(u.id, "activate")}
-                          className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold inline-flex items-center gap-1"
+                          onClick={() => openQuotaModal(u)}
+                          className="px-2.5 py-1.5 rounded-lg border border-slate-300 text-slate-700 hover:bg-slate-50 text-xs font-semibold inline-flex items-center gap-1"
                         >
-                          <UserCheck className="w-3.5 h-3.5" />
-                          {busyId === u.id ? "Provisioning..." : "Activate"}
-                        </button>
-                        <button
-                          disabled={busyId === u.id}
-                          onClick={() => handleAction(u.id, "reject")}
-                          className="px-3 py-1.5 rounded-lg border border-rose-200 text-rose-700 hover:bg-rose-50 text-xs font-semibold inline-flex items-center gap-1"
-                        >
-                          <UserX className="w-3.5 h-3.5" />
-                          Reject
-                        </button>
-                      </>
-                    )}
-                    {u.accountStatus === "ACTIVE" && u.role !== "ADMIN" && (
-                      <button
-                        disabled={busyId === u.id}
-                        onClick={() => handleAction(u.id, "suspend")}
-                        className="px-3 py-1.5 rounded-lg border border-slate-300 text-slate-700 hover:bg-slate-50 text-xs font-semibold inline-flex items-center gap-1"
-                      >
-                        <Ban className="w-3.5 h-3.5" />
-                        Suspend
-                      </button>
-                    )}
-                    {(u.accountStatus === "SUSPENDED" ||
-                      u.accountStatus === "REJECTED") &&
-                      u.role !== "ADMIN" && (
-                        <button
-                          disabled={busyId === u.id}
-                          onClick={() => handleAction(u.id, "activate")}
-                          className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold inline-flex items-center gap-1"
-                        >
-                          <UserCheck className="w-3.5 h-3.5" />
-                          {busyId === u.id ? "Activating..." : "Reactivate"}
+                          <SlidersHorizontal className="w-3.5 h-3.5" />
+                          Quota
                         </button>
                       )}
+
+                      {u.role !== "ADMIN" &&
+                        u.accountStatus === "ACTIVE" &&
+                        onViewUserVms && (
+                          <button
+                            type="button"
+                            onClick={() => onViewUserVms(u.id)}
+                            className="px-2.5 py-1.5 rounded-lg border border-indigo-200 bg-indigo-50/70 text-indigo-700 hover:bg-indigo-100 text-xs font-semibold inline-flex items-center gap-1"
+                          >
+                            VMs ({u._count?.virtualMachines ?? 0})
+                          </button>
+                        )}
+
+                      {u.accountStatus === "PENDING_ADMIN_ACTIVATION" && (
+                        <>
+                          <button
+                            disabled={busyId === u.id}
+                            onClick={() => handleAction(u.id, "activate")}
+                            className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold inline-flex items-center gap-1"
+                          >
+                            <UserCheck className="w-3.5 h-3.5" />
+                            {busyId === u.id ? "Provisioning..." : "Activate"}
+                          </button>
+                          <button
+                            disabled={busyId === u.id}
+                            onClick={() => handleAction(u.id, "reject")}
+                            className="px-3 py-1.5 rounded-lg border border-rose-200 text-rose-700 hover:bg-rose-50 text-xs font-semibold inline-flex items-center gap-1"
+                          >
+                            <UserX className="w-3.5 h-3.5" />
+                            Reject
+                          </button>
+                        </>
+                      )}
+                      {u.accountStatus === "ACTIVE" && u.role !== "ADMIN" && (
+                        <button
+                          disabled={busyId === u.id}
+                          onClick={() => handleAction(u.id, "suspend")}
+                          className="px-3 py-1.5 rounded-lg border border-slate-300 text-slate-700 hover:bg-slate-50 text-xs font-semibold inline-flex items-center gap-1"
+                        >
+                          <Ban className="w-3.5 h-3.5" />
+                          Suspend
+                        </button>
+                      )}
+                      {(u.accountStatus === "SUSPENDED" ||
+                        u.accountStatus === "REJECTED") &&
+                        u.role !== "ADMIN" && (
+                          <button
+                            disabled={busyId === u.id}
+                            onClick={() => handleAction(u.id, "activate")}
+                            className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold inline-flex items-center gap-1"
+                          >
+                            <UserCheck className="w-3.5 h-3.5" />
+                            {busyId === u.id ? "Activating..." : "Reactivate"}
+                          </button>
+                        )}
+                    </div>
                   </td>
                 </tr>
               ))

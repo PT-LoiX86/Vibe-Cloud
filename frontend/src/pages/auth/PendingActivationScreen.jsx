@@ -12,7 +12,7 @@ export function PendingActivationScreen() {
       ? "Your account has been suspended"
       : status === "REJECTED"
         ? "Account registration was rejected"
-        : "Your email is verified!";
+        : "";
 
   const description =
     status === "SUSPENDED"
